@@ -11,15 +11,31 @@ from __future__ import annotations
 
 import os
 import math
+import re
 from typing import Dict, Any, List, Optional, Tuple
 
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageFilter
 import trimesh
 from trimesh.visual import TextureVisuals
 from trimesh.visual.material import PBRMaterial
 from scipy.interpolate import LinearNDInterpolator
+from scipy.ndimage import label as nd_label
 from shapely.geometry import Polygon as ShapelyPolygon
+
+# Disjoint UV atlas regions in normalized [0, 1] space (u_min, u_max, v_pil_min, v_pil_max),
+# where glTF/GL UV is [u, 1.0 - v_pil]. Minimum gutter between regions >= 0.02 (>= 41 px on 2048x2048).
+DISJOINT_UV_LAYOUT: Dict[str, Tuple[float, float, float, float]] = {
+    "PANEL-FRONT-TORSO": (0.02, 0.46, 0.02, 0.56),
+    "PANEL-BACK-TORSO": (0.54, 0.98, 0.02, 0.56),
+    "PANEL-SLEEVE-L": (0.02, 0.28, 0.60, 0.80),
+    "PANEL-SLEEVE-L_cuff": (0.02, 0.28, 0.82, 0.89),
+    "PANEL-SLEEVE-R": (0.32, 0.58, 0.60, 0.80),
+    "PANEL-SLEEVE-R_cuff": (0.32, 0.58, 0.82, 0.89),
+    "PANEL-POCKET-CHEST": (0.64, 0.94, 0.60, 0.86),
+    "PANEL-COLLAR-RIB": (0.02, 0.48, 0.91, 0.98),
+    "PANEL-HEM-BAND": (0.52, 0.98, 0.91, 0.98),
+}
 
 
 # Reference upright Anny anthropometric landmarks (meters, Y-up, +Z forward)
@@ -450,11 +466,16 @@ class PatternGarmentBuilder:
                         z += z_sign * 0.042 * (np.sin(np.pi * (tv ** 1.6)) ** 0.8) * u_taper
                     pts[r, c] = [x, y, z]
 
+            fu_min, fu_max, fv_min, fv_max = DISJOINT_UV_LAYOUT[
+                "PANEL-FRONT-TORSO" if is_front else "PANEL-BACK-TORSO"
+            ]
             for r in range(nrows):
                 for c in range(ncols):
                     u_frac = c / nu
-                    u_tex = 0.05 + 0.60 * (u_frac if is_front else (1.0 - u_frac))
-                    v_pil = 0.18 + 0.64 * np.clip((y_hps - pts[r, c, 1]) / (y_hps - y_hem_bottom), 0.0, 1.0)
+                    u_tex = fu_min + (fu_max - fu_min) * (u_frac if is_front else (1.0 - u_frac))
+                    v_pil = fv_min + (fv_max - fv_min) * np.clip(
+                        (y_hps - pts[r, c, 1]) / (y_hps - y_hem_bottom), 0.0, 1.0
+                    )
                     uvs[r, c] = [u_tex, 1.0 - v_pil]
 
             return pts, uvs
@@ -539,18 +560,21 @@ class PatternGarmentBuilder:
 
             slv_pts = np.zeros((n_ax + 1, n_cap, 3), dtype=np.float64)
             slv_uvs = np.zeros((n_ax + 1, n_cap, 2), dtype=np.float64)
+            slv_panel_key = "PANEL-SLEEVE-L" if is_left else "PANEL-SLEEVE-R"
+            su_min, su_max, sv_min, sv_max = DISJOINT_UV_LAYOUT[slv_panel_key]
+            cu_min, cu_max, cv_min, cv_max = DISJOINT_UV_LAYOUT[f"{slv_panel_key}_cuff"]
             for r, s in enumerate(s_vals):
                 slv_pts[r] = (1.0 - s) * cap_loop + s * cuff_loop
                 for c in range(n_cap):
                     u_frac = c / (n_cap - 1)
                     if r >= seam_idx:
                         t_c = (r - seam_idx) / max(n_ax - seam_idx, 1)
-                        v_pil = 0.858 + 0.067 * t_c
-                        slv_uvs[r, c] = [0.05 + 0.90 * u_frac, 1.0 - v_pil]
+                        v_pil = cv_min + (cv_max - cv_min) * t_c
+                        slv_uvs[r, c] = [cu_min + (cu_max - cu_min) * u_frac, 1.0 - v_pil]
                     else:
                         t_b = r / max(seam_idx, 1)
-                        v_pil = 0.22 + 0.43 * t_b
-                        slv_uvs[r, c] = [0.05 + 0.60 * u_frac, 1.0 - v_pil]
+                        v_pil = sv_min + (sv_max - sv_min) * t_b
+                        slv_uvs[r, c] = [su_min + (su_max - su_min) * u_frac, 1.0 - v_pil]
 
             slv_mesh = _resample_grid_mesh(slv_pts, slv_uvs, reverse_winding=is_left)
             slv_mesh.visual.material = material
@@ -597,12 +621,13 @@ class PatternGarmentBuilder:
         n_col_rows = 4
         col_pts = np.zeros((n_col_rows + 1, n_neck, 3), dtype=np.float64)
         col_uvs = np.zeros((n_col_rows + 1, n_neck, 2), dtype=np.float64)
+        col_u0, col_u1, col_v0, col_v1 = DISJOINT_UV_LAYOUT["PANEL-COLLAR-RIB"]
         for r in range(n_col_rows + 1):
             t_r = r / n_col_rows
             col_pts[r] = (1.0 - t_r) * neck_seam_loop + t_r * collar_top_loop
             for c in range(n_neck):
-                v_pil = 0.105 - 0.090 * t_r
-                col_uvs[r, c] = [0.02 + 0.96 * (c / (n_neck - 1)), 1.0 - v_pil]
+                v_pil = col_v1 - (col_v1 - col_v0) * t_r
+                col_uvs[r, c] = [col_u0 + (col_u1 - col_u0) * (c / (n_neck - 1)), 1.0 - v_pil]
 
         collar_mesh = _resample_grid_mesh(col_pts, col_uvs, reverse_winding=False)
         collar_mesh.visual.material = material
@@ -625,12 +650,13 @@ class PatternGarmentBuilder:
         n_hem_rows = 3
         hem_pts = np.zeros((n_hem_rows + 1, n_hem, 3), dtype=np.float64)
         hem_uvs = np.zeros((n_hem_rows + 1, n_hem, 2), dtype=np.float64)
+        hem_u0, hem_u1, hem_v0, hem_v1 = DISJOINT_UV_LAYOUT["PANEL-HEM-BAND"]
         for r in range(n_hem_rows + 1):
             t_r = r / n_hem_rows
             hem_pts[r] = hem_seam_loop - np.array([0.0, hem_band_h * t_r, 0.0])
             for c in range(n_hem):
-                v_pil = 0.935 + 0.060 * t_r
-                hem_uvs[r, c] = [0.02 + 0.96 * (c / (n_hem - 1)), 1.0 - v_pil]
+                v_pil = hem_v0 + (hem_v1 - hem_v0) * t_r
+                hem_uvs[r, c] = [hem_u0 + (hem_u1 - hem_u0) * (c / (n_hem - 1)), 1.0 - v_pil]
 
         hem_mesh = _resample_grid_mesh(hem_pts, hem_uvs, reverse_winding=True)
         hem_mesh.visual.material = material
@@ -658,6 +684,7 @@ class PatternGarmentBuilder:
         front_z_interp = LinearNDInterpolator(f_flat[:, :2], f_flat[:, 2])
 
         nx_p, ny_p = 10, 12
+        pkt_u0, pkt_u1, pkt_v0, pkt_v1 = DISJOINT_UV_LAYOUT["PANEL-POCKET-CHEST"]
         pkt_pts = np.zeros((ny_p + 1, nx_p + 1, 3), dtype=np.float64)
         pkt_uvs = np.zeros((ny_p + 1, nx_p + 1, 2), dtype=np.float64)
         for r in range(ny_p + 1):
@@ -677,8 +704,8 @@ class PatternGarmentBuilder:
                 is_rim = (r == 0 or r == ny_p or c == 0 or c == nx_p)
                 z_offset = 0.0035 if is_rim else 0.0055
                 pkt_pts[r, c] = [x_eff, y_eff, float(z_val) + z_offset]
-                v_pil = 0.414 - 0.266 * tv
-                pkt_uvs[r, c] = [0.684 + 0.268 * tu, 1.0 - v_pil]
+                v_pil = pkt_v1 - (pkt_v1 - pkt_v0) * tv
+                pkt_uvs[r, c] = [pkt_u0 + (pkt_u1 - pkt_u0) * tu, 1.0 - v_pil]
 
         pocket_mesh = _resample_grid_mesh(pkt_pts, pkt_uvs, reverse_winding=False)
         pocket_mesh.visual.material = material
@@ -1436,17 +1463,742 @@ class PatternGarmentBuilder:
             make_pocket_2d(),
         ]
 
+    @staticmethod
+    def _parse_color_variant_rgb(color_variant: Optional[str]) -> Tuple[int, int, int]:
+        """Parse hex or descriptive color name into an RGB textile tint."""
+        raw = str(color_variant or "").strip()
+        hex_m = re.search(r"#([0-9a-fA-F]{6})\b", raw)
+        if hex_m:
+            hx = hex_m.group(1)
+            return (int(hx[0:2], 16), int(hx[2:4], 16), int(hx[4:6], 16))
+
+        low = raw.lower()
+        palette = [
+            (("olive", "forest", "khaki", "sage", "moss", "hunter"), (44, 58, 34)),
+            (("emerald", "green", "mint", "pine"), (38, 84, 54)),
+            (("navy", "midnight", "indigo", "cobalt", "denim"), (34, 48, 76)),
+            (("blue", "sky", "slate blue"), (74, 114, 156)),
+            (("burgundy", "maroon", "wine", "oxblood"), (102, 28, 42)),
+            (("red", "crimson", "scarlet"), (152, 42, 46)),
+            (("coral", "pink", "rose", "blush"), (224, 116, 134)),
+            (("black", "onyx", "jet"), (34, 36, 40)),
+            (("charcoal", "graphite", "dark grey", "dark gray"), (62, 66, 72)),
+            (("grey", "gray", "ash", "heather", "silver"), (136, 140, 146)),
+            (("white", "ivory", "off-white", "cream", "ecru"), (234, 231, 224)),
+            (("beige", "sand", "oatmeal", "tan", "camel"), (196, 178, 152)),
+            (("brown", "espresso", "coffee", "chocolate"), (88, 60, 44)),
+            (("yellow", "mustard", "ochre", "gold"), (196, 154, 52)),
+            (("purple", "plum", "lavender", "violet"), (94, 62, 122)),
+        ]
+        for keywords, rgb in palette:
+            if any(k in low for k in keywords):
+                return rgb
+        return (122, 130, 142)
+
+    @staticmethod
+    def _sample_foreground_rgb_and_patch(
+        image_path: str, prefer_patch: bool = False
+    ) -> Tuple[Tuple[int, int, int], Optional[np.ndarray]]:
+        """Extract dominant garment RGB (filtering bright studio backdrops) and optional center textile patch."""
+        img = Image.open(image_path).convert("RGB")
+        w, h = img.size
+        arr = np.asarray(img, dtype=np.uint8)
+
+        y0, y1 = int(h * 0.24), max(int(h * 0.24) + 1, int(h * 0.76))
+        x0, x1 = int(w * 0.24), max(int(w * 0.24) + 1, int(w * 0.76))
+        center = arr[y0:y1, x0:x1]
+        flat = center.reshape(-1, 3).astype(np.float32)
+
+        lum = 0.299 * flat[:, 0] + 0.587 * flat[:, 1] + 0.114 * flat[:, 2]
+        sat = np.max(flat, axis=1) - np.min(flat, axis=1)
+        fg_mask = ~((lum > 232.0) & (sat < 18.0))
+        fg_pixels = flat[fg_mask] if np.mean(fg_mask) >= 0.20 else flat
+
+        med = np.median(fg_pixels, axis=0)
+        rgb = (int(np.clip(med[0], 0, 255)), int(np.clip(med[1], 0, 255)), int(np.clip(med[2], 0, 255)))
+
+        patch = None
+        if min(w, h) >= 64 and (prefer_patch or np.mean(fg_mask) >= 0.65):
+            side = max(48, min(512, int(min(center.shape[0], center.shape[1]) * 0.75)))
+            cy, cx = arr.shape[0] // 2, arr.shape[1] // 2
+            hs = side // 2
+            crop = arr[max(0, cy - hs) : cy + hs, max(0, cx - hs) : cx + hs]
+            if crop.shape[0] >= 32 and crop.shape[1] >= 32:
+                patch = crop
+        return rgb, patch
+
+    @staticmethod
+    def _build_seamless_tile_from_patch(patch: np.ndarray, tile_size: int = 256) -> Image.Image:
+        """Create a lighting-flattened 2x2 mirrored tile from a fabric macro patch so seams and vignettes disappear."""
+        half = max(32, tile_size // 2)
+        base = Image.fromarray(patch, mode="RGB").resize((half, half), Image.Resampling.BICUBIC)
+        # Flatten slow lighting vignette across the swatch while preserving crisp weave detail
+        arr = np.asarray(base, dtype=np.float32)
+        low_freq = np.asarray(base.filter(ImageFilter.GaussianBlur(radius=max(8, half // 6))), dtype=np.float32)
+        mean_rgb = arr.mean(axis=(0, 1), keepdims=True)
+        even = np.clip(arr - low_freq + mean_rgb, 0, 255).astype(np.uint8)
+        base_even = Image.fromarray(even, mode="RGB")
+
+        flipped_h = base_even.transpose(Image.Transpose.FLIP_LEFT_RIGHT)
+        flipped_v = base_even.transpose(Image.Transpose.FLIP_TOP_BOTTOM)
+        flipped_hv = flipped_h.transpose(Image.Transpose.FLIP_TOP_BOTTOM)
+
+        tile = Image.new("RGB", (half * 2, half * 2))
+        tile.paste(base_even, (0, 0))
+        tile.paste(flipped_h, (half, 0))
+        tile.paste(flipped_v, (0, half))
+        tile.paste(flipped_hv, (half, half))
+        return tile
+
+    @staticmethod
+    def _build_procedural_knit_tile(
+        rgb: Tuple[int, int, int], structure: str = "", tile_size: int = 256
+    ) -> Image.Image:
+        """Synthesize a crisp deterministic woven/knit micro-texture tile around a sampled garment color."""
+        y_idx, x_idx = np.mgrid[0:tile_size, 0:tile_size]
+        freq = 8.0 if "rib" in structure.lower() else 12.0
+        warp = np.sin(x_idx * (2.0 * np.pi / freq))
+        weft = np.cos(y_idx * (2.0 * np.pi / freq))
+        delta = (warp * 3.5 + weft * 3.5) if "woven" in structure.lower() else (warp * 5.0 + weft * 2.5)
+        arr = np.zeros((tile_size, tile_size, 3), dtype=np.uint8)
+        for ch in range(3):
+            arr[:, :, ch] = np.clip(float(rgb[ch]) + delta, 0, 255).astype(np.uint8)
+        return Image.fromarray(arr, mode="RGB")
+
+    @staticmethod
+    def _is_storefront_safe_image(im: Dict[str, Any]) -> bool:
+        """True only when image role explicitly permits public storefront usage."""
+        roles = [str(r) for r in (im.get("roles") or [im.get("role") or ""])]
+        return any(r in ("storefront_gallery", "both") for r in roles)
+
+    @staticmethod
+    def _extract_clean_torso_projection(image_path: str) -> Dict[str, Any]:
+        """
+        Deterministically isolate, center, and crop the torso region from a front/back studio tee photo.
+        Fails closed when resolution, corner background uniformity, garment area, foreground-background
+        contrast, mid-torso width stability, or crop foreground purity cannot be guaranteed.
+        """
+        img = Image.open(image_path).convert("RGB")
+        W, H = img.size
+        if min(W, H) < 128:
+            return {"ok": False, "reason": "image_resolution_below_128px", "resolution": [W, H]}
+
+        arr = np.asarray(img, dtype=np.uint8)
+        cw = max(8, int(W * 0.06))
+        ch = max(8, int(H * 0.06))
+        corners = np.concatenate(
+            [arr[0:ch, 0:cw].reshape(-1, 3), arr[0:ch, W - cw : W].reshape(-1, 3)],
+            axis=0,
+        ).astype(np.float32)
+        bg_med = np.median(corners, axis=0)
+        bg_std = float(np.mean(np.std(corners, axis=0)))
+        if bg_std > 18.0:
+            return {
+                "ok": False,
+                "reason": f"non_uniform_or_cluttered_backdrop(std={bg_std:.1f})",
+                "resolution": [W, H],
+            }
+
+        bg_tol = max(24.0, min(42.0, 22.0 + 1.5 * bg_std))
+        dist = np.linalg.norm(arr.astype(np.float32) - bg_med[None, None, :], axis=2)
+        labeled, _ = nd_label(dist <= bg_tol)
+        border_labels = (
+            set(np.unique(labeled[0, :]).tolist())
+            | set(np.unique(labeled[:, 0]).tolist())
+            | set(np.unique(labeled[:, W - 1]).tolist())
+        )
+        border_labels.discard(0)
+        if not border_labels:
+            return {"ok": False, "reason": "no_outer_background_detected", "resolution": [W, H]}
+
+        bg_connected = np.isin(labeled, list(border_labels))
+        fg_mask = ~bg_connected
+        fg_frac = float(np.mean(fg_mask))
+        if fg_frac < 0.12 or fg_frac > 0.92:
+            return {
+                "ok": False,
+                "reason": f"foreground_area_out_of_bounds({fg_frac:.3f})",
+                "resolution": [W, H],
+            }
+
+        fg_pixels = arr[fg_mask].astype(np.float32)
+        fg_med = np.median(fg_pixels, axis=0)
+        contrast = float(np.linalg.norm(fg_med - bg_med))
+        if contrast < 18.0:
+            return {
+                "ok": False,
+                "reason": f"insufficient_foreground_contrast({contrast:.1f})",
+                "resolution": [W, H],
+            }
+        fg_rgb = (
+            int(np.clip(fg_med[0], 0, 255)),
+            int(np.clip(fg_med[1], 0, 255)),
+            int(np.clip(fg_med[2], 0, 255)),
+        )
+
+        ys, _ = np.where(fg_mask)
+        y0, y1 = int(ys.min()), int(ys.max())
+        h_fg = y1 - y0 + 1
+        if h_fg < 64:
+            return {"ok": False, "reason": "foreground_height_too_small", "resolution": [W, H]}
+
+        mid_start = y0 + int(0.48 * h_fg)
+        mid_end = y0 + int(0.85 * h_fg)
+        row_widths: List[int] = []
+        valid_widths: List[int] = []
+        valid_centers: List[float] = []
+        for ry in range(mid_start, max(mid_start + 1, mid_end)):
+            rxs = np.where(fg_mask[ry])[0]
+            if len(rxs) == 0:
+                continue
+            rw = int(rxs.max() - rxs.min() + 1)
+            row_widths.append(rw)
+            if 0.22 * W <= rw <= 0.88 * W:
+                valid_widths.append(rw)
+                valid_centers.append(0.5 * float(rxs.min() + rxs.max()))
+
+        if len(valid_widths) < max(8, int(0.30 * (mid_end - mid_start))):
+            return {"ok": False, "reason": "mid_torso_not_cleanly_bounded", "resolution": [W, H]}
+        valid_frac = len(valid_widths) / max(1, len(row_widths))
+        med_w = float(np.median(valid_widths))
+        rel_std = float(np.std(valid_widths)) / max(1.0, med_w)
+        if valid_frac < 0.80 or rel_std > 0.15:
+            return {
+                "ok": False,
+                "reason": f"unstable_torso_silhouette(valid={valid_frac:.2f},std={rel_std:.2f})",
+                "resolution": [W, H],
+            }
+
+        cx = float(np.median(valid_centers))
+        tx0 = max(0, int(round(cx - 0.45 * med_w)))
+        tx1 = min(W, int(round(cx + 0.45 * med_w)))
+        ty0 = min(H - 1, y0 + int(0.14 * h_fg))
+        ty1 = max(ty0 + 1, min(H, y0 + int(0.96 * h_fg)))
+        if (tx1 - tx0) < 64 or (ty1 - ty0) < 64:
+            return {"ok": False, "reason": "torso_crop_below_minimum_size", "resolution": [W, H]}
+
+        crop_fg = fg_mask[ty0:ty1, tx0:tx1]
+        crop_purity = float(np.mean(crop_fg))
+        if crop_purity < 0.94:
+            return {
+                "ok": False,
+                "reason": f"torso_crop_purity_below_threshold({crop_purity:.3f})",
+                "resolution": [W, H],
+                "fg_rgb": fg_rgb,
+            }
+
+        crop_arr = arr[ty0:ty1, tx0:tx1].copy()
+        fill_px = np.array(fg_rgb, dtype=np.uint8)
+        crop_arr[~crop_fg] = fill_px
+        for ry in range(crop_arr.shape[0]):
+            if np.all(crop_fg[ry]):
+                continue
+            cols = np.where(crop_fg[ry])[0]
+            if len(cols) > 0:
+                if cols[0] > 0:
+                    crop_arr[ry, : cols[0]] = crop_arr[ry, cols[0]]
+                if cols[-1] + 1 < crop_arr.shape[1]:
+                    crop_arr[ry, cols[-1] + 1 :] = crop_arr[ry, cols[-1]]
+
+        return {
+            "ok": True,
+            "crop_img": Image.fromarray(crop_arr, mode="RGB"),
+            "fg_rgb": fg_rgb,
+            "crop_purity": round(crop_purity, 4),
+            "fg_frac": round(fg_frac, 4),
+            "contrast": round(contrast, 2),
+            "resolution": [W, H],
+        }
+
+    @staticmethod
+    def _sample_clean_storefront_swatch(image_path: str) -> Optional[Tuple[int, int, int]]:
+        """Sample dominant foreground RGB from an auxiliary storefront view (trim/close-up) safely."""
+        img = Image.open(image_path).convert("RGB")
+        W, H = img.size
+        if min(W, H) < 64:
+            return None
+        arr = np.asarray(img, dtype=np.uint8)
+        cw = max(6, int(W * 0.06))
+        ch = max(6, int(H * 0.06))
+        corners = np.concatenate(
+            [arr[0:ch, 0:cw].reshape(-1, 3), arr[0:ch, W - cw : W].reshape(-1, 3)],
+            axis=0,
+        ).astype(np.float32)
+        bg_med = np.median(corners, axis=0)
+        bg_std = float(np.mean(np.std(corners, axis=0)))
+        if bg_std <= 18.0:
+            dist = np.linalg.norm(arr.astype(np.float32) - bg_med[None, None, :], axis=2)
+            fg = arr[dist > max(22.0, 20.0 + 1.4 * bg_std)].astype(np.float32)
+            if len(fg) >= max(64, int(0.08 * W * H)):
+                med = np.median(fg, axis=0)
+                if float(np.linalg.norm(med - bg_med)) >= 14.0:
+                    return (
+                        int(np.clip(med[0], 0, 255)),
+                        int(np.clip(med[1], 0, 255)),
+                        int(np.clip(med[2], 0, 255)),
+                    )
+            return None
+
+        # Macro full-frame weave without outer studio border: use center patch if bright-neutral is not dominant
+        y0, y1 = int(H * 0.25), max(int(H * 0.25) + 1, int(H * 0.75))
+        x0, x1 = int(W * 0.25), max(int(W * 0.25) + 1, int(W * 0.75))
+        flat = arr[y0:y1, x0:x1].reshape(-1, 3).astype(np.float32)
+        if float(np.mean(np.std(flat, axis=0))) > 45.0:
+            return None
+        med = np.median(flat, axis=0)
+        return (
+            int(np.clip(med[0], 0, 255)),
+            int(np.clip(med[1], 0, 255)),
+            int(np.clip(med[2], 0, 255)),
+        )
+
+    @staticmethod
+    def _paste_uv_box_with_bleed(
+        canvas: Image.Image,
+        patch_img: Image.Image,
+        uv_box: Tuple[float, float, float, float],
+        pad_px: int = 10,
+    ) -> None:
+        """Resize patch cleanly into normalized [u0, u1, v_pil0, v_pil1] UV rect with edge-clamped bleed."""
+        cw, ch = canvas.size
+        u0, u1, v0, v1 = uv_box
+        x0 = max(0, int(round(u0 * cw)))
+        x1 = min(cw, int(round(u1 * cw)))
+        y0 = max(0, int(round(v0 * ch)))
+        y1 = min(ch, int(round(v1 * ch)))
+        bw = max(1, x1 - x0)
+        bh = max(1, y1 - y0)
+        resized = patch_img.convert("RGB").resize((bw, bh), Image.Resampling.BICUBIC)
+        arr = np.asarray(resized, dtype=np.uint8)
+        padded = np.pad(arr, ((pad_px, pad_px), (pad_px, pad_px), (0, 0)), mode="edge")
+        px = max(0, x0 - pad_px)
+        py = max(0, y0 - pad_px)
+        crop_left = px - (x0 - pad_px)
+        crop_top = py - (y0 - pad_px)
+        pw = min(cw - px, padded.shape[1] - crop_left)
+        ph = min(ch - py, padded.shape[0] - crop_top)
+        canvas.paste(
+            Image.fromarray(padded[crop_top : crop_top + ph, crop_left : crop_left + pw], mode="RGB"),
+            (px, py),
+        )
+
+    @classmethod
+    def _repack_legacy_diffuse_to_disjoint(cls, src_img: Image.Image) -> Image.Image:
+        """
+        Repack legacy shared-UV garment_texture_diffuse.png into DISJOINT_UV_LAYOUT in memory
+        without modifying the protected baseline texture file on disk.
+        """
+        src = src_img.convert("RGBA")
+        W, H = src.size
+        out = Image.new("RGBA", (W, H))
+
+        def _crop_norm(u0: float, u1: float, v0: float, v1: float) -> Image.Image:
+            return src.crop((int(round(u0 * W)), int(round(v0 * H)), int(round(u1 * W)), int(round(v1 * H)))).convert("RGB")
+
+        base_swatch = _crop_norm(0.10, 0.60, 0.25, 0.75).resize((256, 256), Image.Resampling.BICUBIC)
+        rgb_canvas = Image.new("RGB", (W, H))
+        for yy in range(0, H, 256):
+            for xx in range(0, W, 256):
+                rgb_canvas.paste(base_swatch, (xx, yy))
+
+        torso_region = _crop_norm(0.05, 0.65, 0.18, 0.82)
+        sleeve_region = _crop_norm(0.05, 0.65, 0.22, 0.65)
+        cuff_region = _crop_norm(0.05, 0.95, 0.858, 0.925)
+        pocket_region = _crop_norm(0.684, 0.952, 0.148, 0.414)
+        collar_region = _crop_norm(0.02, 0.98, 0.015, 0.105)
+        hem_region = _crop_norm(0.02, 0.98, 0.935, 0.995)
+
+        cls._paste_uv_box_with_bleed(rgb_canvas, torso_region, DISJOINT_UV_LAYOUT["PANEL-FRONT-TORSO"])
+        cls._paste_uv_box_with_bleed(rgb_canvas, torso_region, DISJOINT_UV_LAYOUT["PANEL-BACK-TORSO"])
+        cls._paste_uv_box_with_bleed(rgb_canvas, sleeve_region, DISJOINT_UV_LAYOUT["PANEL-SLEEVE-L"])
+        cls._paste_uv_box_with_bleed(rgb_canvas, sleeve_region, DISJOINT_UV_LAYOUT["PANEL-SLEEVE-R"])
+        cls._paste_uv_box_with_bleed(rgb_canvas, cuff_region, DISJOINT_UV_LAYOUT["PANEL-SLEEVE-L_cuff"])
+        cls._paste_uv_box_with_bleed(rgb_canvas, cuff_region, DISJOINT_UV_LAYOUT["PANEL-SLEEVE-R_cuff"])
+        cls._paste_uv_box_with_bleed(rgb_canvas, pocket_region, DISJOINT_UV_LAYOUT["PANEL-POCKET-CHEST"])
+        cls._paste_uv_box_with_bleed(rgb_canvas, collar_region, DISJOINT_UV_LAYOUT["PANEL-COLLAR-RIB"])
+        cls._paste_uv_box_with_bleed(rgb_canvas, hem_region, DISJOINT_UV_LAYOUT["PANEL-HEM-BAND"])
+
+        out.paste(rgb_canvas.convert("RGBA"), (0, 0))
+        return out
+
+    @classmethod
+    def synthesize_garment_texture_atlas(
+        cls,
+        out_path: str,
+        images_meta: Optional[List[Dict[str, Any]]] = None,
+        color_variant: Optional[str] = None,
+        fabric_profile: Optional[Dict[str, Any]] = None,
+        sku: str = "",
+    ) -> Dict[str, Any]:
+        """
+        Deterministically synthesize a 2048x2048 PBR diffuse atlas with strictly disjoint panel UVs.
+
+        Mapping & Privacy rules:
+        - Filters strictly to storefront-safe images (`role in ('storefront_gallery', 'both')`).
+          Private `technical_reference`-only images NEVER contribute pixels or RGBs to generated GLBs.
+        - `front` maps ONLY to `PANEL-FRONT-TORSO` and `back` maps ONLY to `PANEL-BACK-TORSO`,
+          each gated by fail-closed studio segmentation & torso alignment checks.
+        - `left_side` and `right_side` are never guessed as sleeves and are recorded in
+          `unused_storefront_views` because the 7-panel tee mesh has no side torso panel.
+        - Sleeves, cuffs, collar, hem, and pocket use clean swatch fallbacks (sampling clean
+          storefront trim color when unambiguous, or matching garment RGB) without misrepresenting
+          angled trim photos as full 360-degree UV projections.
+        - Preserves `garment_texture_diffuse.png` (repacked in memory to disjoint UVs) only for an
+          unmodified `TSH-WW-CREW-001` Coral Pink prototype seed.
+        """
+        images_meta = images_meta or []
+        storefront_by_view: Dict[str, Dict[str, Any]] = {}
+        excluded_technical_only_images: List[Dict[str, Any]] = []
+
+        for im in images_meta:
+            vp = im.get("viewpoint")
+            lp = im.get("local_path")
+            has_local = bool(vp and lp and os.path.isfile(lp))
+            if cls._is_storefront_safe_image(im):
+                if has_local:
+                    storefront_by_view[vp] = im
+            elif vp:
+                excluded_technical_only_images.append({
+                    "viewpoint": vp,
+                    "id": im.get("id"),
+                    "role": im.get("role") or "technical_reference",
+                    "excluded_reason": "technical_reference_only_private",
+                })
+
+        def _uv_bounds_dict(key: str) -> Dict[str, List[float]]:
+            u0, u1, v0, v1 = DISJOINT_UV_LAYOUT[key]
+            return {"u": [u0, u1], "v_pil": [v0, v1]}
+
+        cv_low = str(color_variant or "").lower()
+        is_prototype_default = (
+            sku == "TSH-WW-CREW-001"
+            and len(storefront_by_view) == 0
+            and len([e for e in excluded_technical_only_images if str(e.get("id") or "") != "seed-closeup"]) == 0
+            and (not cv_low or "coral" in cv_low or "pink" in cv_low)
+        )
+        if is_prototype_default:
+            proto_prov = {
+                p: {
+                    "mapping_mode": "prototype_default_atlas_repacked",
+                    "source_viewpoint": None,
+                    "source_image_id": None,
+                    "source_role": None,
+                    "source_sha256": None,
+                    "fallback_reason": "unmodified_seed_prototype_default",
+                    "sampled_rgb": None,
+                    "uv_bounds": _uv_bounds_dict(p),
+                }
+                for p in (
+                    "PANEL-FRONT-TORSO",
+                    "PANEL-BACK-TORSO",
+                    "PANEL-SLEEVE-L",
+                    "PANEL-SLEEVE-R",
+                    "PANEL-POCKET-CHEST",
+                    "PANEL-COLLAR-RIB",
+                    "PANEL-HEM-BAND",
+                )
+            }
+            return {
+                "atlas_path": None,
+                "atlas_mode": "prototype_default_atlas",
+                "uv_layout_mode": "disjoint_7_panel_v2",
+                "geometry_source": "parametric_pattern_and_measurements",
+                "geometry_reconstructed_from_photos": False,
+                "graphics_and_layout_reconstructed": False,
+                "uv_layout_shared_torso_sleeves": False,
+                "texture_disclaimer": "Prototype default Coral Pink atlas (repacked to disjoint UVs) for unmodified TSH-WW-CREW-001 only.",
+                "source_images_used": [],
+                "unused_storefront_views": [],
+                "excluded_technical_only_images": excluded_technical_only_images,
+                "panel_provenance": proto_prov,
+                "atlas_regions_affected": {k: v["mapping_mode"] for k, v in proto_prov.items()},
+                "sampled_rgb": None,
+                "color_variant_used": color_variant,
+                "resolution": [2048, 2048],
+            }
+
+        structure = str((fabric_profile or {}).get("structure", ""))
+        front_rec = storefront_by_view.get("front")
+        back_rec = storefront_by_view.get("back")
+        front_res = cls._extract_clean_torso_projection(front_rec["local_path"]) if front_rec else None
+        back_res = cls._extract_clean_torso_projection(back_rec["local_path"]) if back_rec else None
+
+        front_ok = bool(front_res and front_res.get("ok"))
+        back_ok = bool(back_res and back_res.get("ok"))
+
+        # Determine primary garment RGB cleanly without failing open to cluttered backgrounds
+        primary_rgb: Optional[Tuple[int, int, int]] = None
+        storefront_swatch_seed_vp: Optional[str] = None
+        if front_ok:
+            primary_rgb = front_res["fg_rgb"]
+            storefront_swatch_seed_vp = "front"
+        elif back_ok:
+            primary_rgb = back_res["fg_rgb"]
+            storefront_swatch_seed_vp = "back"
+        else:
+            for aux_vp in ("close_up", "collar", "cuff", "left_side", "right_side"):
+                aux_rec = storefront_by_view.get(aux_vp)
+                if aux_rec:
+                    aux_rgb = cls._sample_clean_storefront_swatch(aux_rec["local_path"])
+                    if aux_rgb is not None:
+                        primary_rgb = aux_rgb
+                        storefront_swatch_seed_vp = aux_vp
+                        break
+
+        used_color_variant_only = primary_rgb is None
+        if primary_rgb is None:
+            primary_rgb = cls._parse_color_variant_rgb(color_variant)
+
+        size = 2048
+        body_tile = cls._build_procedural_knit_tile(primary_rgb, structure=structure, tile_size=256)
+        canvas = Image.new("RGB", (size, size))
+        tw, th = body_tile.size
+        for yy in range(0, size, th):
+            for xx in range(0, size, tw):
+                canvas.paste(body_tile, (xx, yy))
+
+        source_images_used: List[Dict[str, Any]] = []
+        unused_storefront_views: List[Dict[str, Any]] = []
+        panel_provenance: Dict[str, Dict[str, Any]] = {}
+
+        def _tile_for_box(box_key: str, rgb: Tuple[int, int, int], tile_struct: str = structure) -> None:
+            tile = cls._build_procedural_knit_tile(rgb, structure=tile_struct, tile_size=256)
+            u0, u1, v0, v1 = DISJOINT_UV_LAYOUT[box_key]
+            bw = max(64, int(round((u1 - u0) * size)))
+            bh = max(64, int(round((v1 - v0) * size)))
+            patch = Image.new("RGB", (bw, bh))
+            for yy in range(0, bh, tile.size[1]):
+                for xx in range(0, bw, tile.size[0]):
+                    patch.paste(tile, (xx, yy))
+            cls._paste_uv_box_with_bleed(canvas, patch, DISJOINT_UV_LAYOUT[box_key])
+
+        def _record_used_source(rec: Dict[str, Any], vp: str, target_panel: str, mode: str, rgb: Tuple[int, int, int]) -> None:
+            source_images_used.append({
+                "viewpoint": vp,
+                "id": rec.get("id"),
+                "role": rec.get("role"),
+                "sha256": rec.get("sha256"),
+                "mapping_mode": mode,
+                "sampled_rgb": list(rgb),
+                "target_regions": [target_panel],
+            })
+
+        # 1. Torso Front & Back (independent direct photo projection or fail-closed swatch fallback)
+        for vp, panel_key, rec, res, ok in (
+            ("front", "PANEL-FRONT-TORSO", front_rec, front_res, front_ok),
+            ("back", "PANEL-BACK-TORSO", back_rec, back_res, back_ok),
+        ):
+            if ok and rec and res:
+                cls._paste_uv_box_with_bleed(canvas, res["crop_img"], DISJOINT_UV_LAYOUT[panel_key])
+                panel_provenance[panel_key] = {
+                    "mapping_mode": "direct_photo_projection",
+                    "source_viewpoint": vp,
+                    "source_image_id": rec.get("id"),
+                    "source_role": rec.get("role"),
+                    "source_sha256": rec.get("sha256"),
+                    "fallback_reason": None,
+                    "sampled_rgb": list(res["fg_rgb"]),
+                    "crop_purity": res.get("crop_purity"),
+                    "uv_bounds": _uv_bounds_dict(panel_key),
+                }
+                _record_used_source(rec, vp, panel_key, "direct_photo_projection", res["fg_rgb"])
+            else:
+                if rec and res:
+                    fb_reason = f"failed_torso_isolation:{res['reason']}"
+                    unused_storefront_views.append({
+                        "viewpoint": vp,
+                        "id": rec.get("id"),
+                        "role": rec.get("role"),
+                        "used_in_panels": [],
+                        "reason": fb_reason,
+                    })
+                else:
+                    fb_reason = (
+                        f"no_storefront_{vp}_view_provided"
+                        if not used_color_variant_only
+                        else f"no_storefront_{vp}_view_color_variant_fallback"
+                    )
+                _tile_for_box(panel_key, primary_rgb, structure)
+                panel_provenance[panel_key] = {
+                    "mapping_mode": "color_variant_swatch" if used_color_variant_only else "swatch_fallback",
+                    "source_viewpoint": storefront_swatch_seed_vp,
+                    "source_image_id": storefront_by_view[storefront_swatch_seed_vp].get("id") if storefront_swatch_seed_vp else None,
+                    "source_role": storefront_by_view[storefront_swatch_seed_vp].get("role") if storefront_swatch_seed_vp else None,
+                    "source_sha256": storefront_by_view[storefront_swatch_seed_vp].get("sha256") if storefront_swatch_seed_vp else None,
+                    "fallback_reason": fb_reason,
+                    "sampled_rgb": list(primary_rgb),
+                    "uv_bounds": _uv_bounds_dict(panel_key),
+                }
+
+        # 2. Sleeves (L/R) & Pocket: always swatch fallback derived from clean storefront body color (never side views)
+        seed_rec = storefront_by_view.get(storefront_swatch_seed_vp) if storefront_swatch_seed_vp else None
+        for panel_key, cuff_box, reason in (
+            ("PANEL-SLEEVE-L", "PANEL-SLEEVE-L_cuff", "no_isolated_sleeve_view_side_views_never_guessed_as_sleeves"),
+            ("PANEL-SLEEVE-R", "PANEL-SLEEVE-R_cuff", "no_isolated_sleeve_view_side_views_never_guessed_as_sleeves"),
+            ("PANEL-POCKET-CHEST", None, "no_isolated_pocket_view_using_body_swatch"),
+        ):
+            _tile_for_box(panel_key, primary_rgb, structure)
+            if cuff_box:
+                # Check optional storefront cuff color swatch below; start with body-shaded rib swatch
+                cuff_rgb = tuple(max(0, min(255, int(c * 0.93))) for c in primary_rgb)
+                cuff_rec = storefront_by_view.get("cuff")
+                if cuff_rec:
+                    c_rgb = cls._sample_clean_storefront_swatch(cuff_rec["local_path"])
+                    if c_rgb is not None:
+                        cuff_rgb = c_rgb
+                _tile_for_box(cuff_box, cuff_rgb, "rib")
+
+            panel_provenance[panel_key] = {
+                "mapping_mode": "color_variant_swatch" if used_color_variant_only else "swatch_fallback",
+                "source_viewpoint": storefront_swatch_seed_vp,
+                "source_image_id": seed_rec.get("id") if seed_rec else None,
+                "source_role": seed_rec.get("role") if seed_rec else None,
+                "source_sha256": seed_rec.get("sha256") if seed_rec else None,
+                "fallback_reason": "color_variant_procedural_swatch" if used_color_variant_only else reason,
+                "sampled_rgb": list(primary_rgb),
+                "uv_bounds": _uv_bounds_dict(panel_key),
+            }
+
+        # 3. Collar & Hem trims
+        collar_rec = storefront_by_view.get("collar")
+        collar_rgb_clean = cls._sample_clean_storefront_swatch(collar_rec["local_path"]) if collar_rec else None
+        if collar_rec and collar_rgb_clean is not None:
+            _tile_for_box("PANEL-COLLAR-RIB", collar_rgb_clean, "rib")
+            panel_provenance["PANEL-COLLAR-RIB"] = {
+                "mapping_mode": "trim_color_swatch_fallback",
+                "source_viewpoint": "collar",
+                "source_image_id": collar_rec.get("id"),
+                "source_role": collar_rec.get("role"),
+                "source_sha256": collar_rec.get("sha256"),
+                "fallback_reason": "collar_macro_color_sampled_only_not_cylindrically_projected",
+                "sampled_rgb": list(collar_rgb_clean),
+                "uv_bounds": _uv_bounds_dict("PANEL-COLLAR-RIB"),
+            }
+            _record_used_source(collar_rec, "collar", "PANEL-COLLAR-RIB", "trim_color_swatch_fallback", collar_rgb_clean)
+        else:
+            col_rgb = tuple(max(0, min(255, int(c * 0.92))) for c in primary_rgb)
+            _tile_for_box("PANEL-COLLAR-RIB", col_rgb, "rib")
+            panel_provenance["PANEL-COLLAR-RIB"] = {
+                "mapping_mode": "color_variant_swatch" if used_color_variant_only else "swatch_fallback",
+                "source_viewpoint": storefront_swatch_seed_vp,
+                "source_image_id": seed_rec.get("id") if seed_rec else None,
+                "source_role": seed_rec.get("role") if seed_rec else None,
+                "source_sha256": seed_rec.get("sha256") if seed_rec else None,
+                "fallback_reason": (
+                    "collar_failed_clean_color_sampling_derived_rib_shade"
+                    if collar_rec
+                    else "derived_rib_shade_from_body_swatch"
+                ),
+                "sampled_rgb": list(col_rgb),
+                "uv_bounds": _uv_bounds_dict("PANEL-COLLAR-RIB"),
+            }
+
+        cuff_rec = storefront_by_view.get("cuff")
+        if cuff_rec:
+            cuff_rgb_clean = cls._sample_clean_storefront_swatch(cuff_rec["local_path"])
+            if cuff_rgb_clean is not None:
+                _record_used_source(cuff_rec, "cuff", "PANEL-SLEEVE-CUFFS", "trim_color_swatch_fallback", cuff_rgb_clean)
+                for sp in ("PANEL-SLEEVE-L", "PANEL-SLEEVE-R"):
+                    panel_provenance[sp]["cuff_source_viewpoint"] = "cuff"
+                    panel_provenance[sp]["cuff_mapping_mode"] = "trim_color_swatch_fallback"
+            else:
+                unused_storefront_views.append({
+                    "viewpoint": "cuff",
+                    "id": cuff_rec.get("id"),
+                    "role": cuff_rec.get("role"),
+                    "used_in_panels": [],
+                    "reason": "cuff_photo_failed_clean_color_isolation_derived_rib_shade_used",
+                })
+
+        hem_rgb = tuple(max(0, min(255, int(c * 0.94))) for c in primary_rgb)
+        _tile_for_box("PANEL-HEM-BAND", hem_rgb, "rib")
+        panel_provenance["PANEL-HEM-BAND"] = {
+            "mapping_mode": "color_variant_swatch" if used_color_variant_only else "swatch_fallback",
+            "source_viewpoint": storefront_swatch_seed_vp,
+            "source_image_id": seed_rec.get("id") if seed_rec else None,
+            "source_role": seed_rec.get("role") if seed_rec else None,
+            "source_sha256": seed_rec.get("sha256") if seed_rec else None,
+            "fallback_reason": "derived_hem_rib_shade_from_body_swatch",
+            "sampled_rgb": list(hem_rgb),
+            "uv_bounds": _uv_bounds_dict("PANEL-HEM-BAND"),
+        }
+
+        # 4. Explicitly document unused storefront views (e.g. side views, macro close-up, rejected trim)
+        for aux_vp in ("left_side", "right_side", "close_up"):
+            aux_rec = storefront_by_view.get(aux_vp)
+            if not aux_rec:
+                continue
+            if aux_vp in ("left_side", "right_side"):
+                reason = "mesh_has_no_unambiguous_side_panel_never_guessed_as_sleeve"
+            else:
+                reason = (
+                    "macro_closeup_sampled_as_body_swatch_fallback_only"
+                    if storefront_swatch_seed_vp == "close_up"
+                    else "macro_closeup_excluded_from_full_panel_projection"
+                )
+            unused_storefront_views.append({
+                "viewpoint": aux_vp,
+                "id": aux_rec.get("id"),
+                "role": aux_rec.get("role"),
+                "used_in_panels": [],
+                "reason": reason,
+            })
+        if collar_rec and collar_rgb_clean is None:
+            unused_storefront_views.append({
+                "viewpoint": "collar",
+                "id": collar_rec.get("id"),
+                "role": collar_rec.get("role"),
+                "used_in_panels": [],
+                "reason": "collar_photo_failed_clean_color_isolation_derived_rib_shade_used",
+            })
+
+        rgba = canvas.convert("RGBA")
+        os.makedirs(os.path.dirname(out_path), exist_ok=True)
+        rgba.save(out_path, format="PNG")
+
+        if front_ok or back_ok:
+            atlas_mode = "disjoint_multiview_front_back_projection"
+        elif len(source_images_used) > 0 or storefront_swatch_seed_vp is not None:
+            atlas_mode = "storefront_color_fabric_swatch_approximation"
+        else:
+            atlas_mode = "color_variant_procedural_swatch"
+
+        disclaimer = (
+            "Parametric 7-panel tee geometry (not photo-reconstructed 3D). "
+            "UV layout is strictly disjoint across all 7 panels: approved studio front/back photos map "
+            "independently to front/back torso panels when cleanly isolated; sleeves, pocket, collar, "
+            "cuffs, and hem use disclosed fabric/color swatch fallbacks. Side views are never guessed "
+            "as sleeves, and technical_reference-only images are excluded."
+        )
+        return {
+            "atlas_path": out_path,
+            "atlas_mode": atlas_mode,
+            "uv_layout_mode": "disjoint_7_panel_v2",
+            "geometry_source": "parametric_pattern_and_measurements",
+            "geometry_reconstructed_from_photos": False,
+            "graphics_and_layout_reconstructed": bool(front_ok or back_ok),
+            "uv_layout_shared_torso_sleeves": False,
+            "texture_disclaimer": disclaimer,
+            "source_images_used": source_images_used,
+            "unused_storefront_views": unused_storefront_views,
+            "excluded_technical_only_images": excluded_technical_only_images,
+            "panel_provenance": panel_provenance,
+            "atlas_regions_affected": {k: v["mapping_mode"] for k, v in panel_provenance.items()},
+            "sampled_rgb": list(primary_rgb),
+            "color_variant_used": color_variant,
+            "resolution": [size, size],
+        }
+
     @classmethod
     def _load_or_create_atlas(cls, texture_atlas_path: Optional[str] = None) -> Image.Image:
-        candidates = []
-        if texture_atlas_path:
-            candidates.append(texture_atlas_path)
-        candidates.extend([
+        if texture_atlas_path and os.path.exists(texture_atlas_path):
+            return Image.open(texture_atlas_path).convert("RGBA")
+        candidates = [
             os.path.join(os.getcwd(), "frontend", "public", "garments", "garment_texture_diffuse.png"),
             os.path.join(os.getcwd(), "..", "frontend", "public", "garments", "garment_texture_diffuse.png"),
             os.path.join(os.path.dirname(__file__), "..", "..", "..", "..", "frontend", "public", "garments", "garment_texture_diffuse.png"),
-        ])
+        ]
         for c in candidates:
             if c and os.path.exists(c):
-                return Image.open(c).convert("RGBA")
+                return cls._repack_legacy_diffuse_to_disjoint(Image.open(c).convert("RGBA"))
         raise FileNotFoundError("Required PBR texture atlas 'garment_texture_diffuse.png' not found.")

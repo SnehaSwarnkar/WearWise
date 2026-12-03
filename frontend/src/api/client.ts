@@ -97,14 +97,14 @@ export function getCsrfToken(): string | null {
 }
 
 export function getStoreApiBase(): string {
-  if (typeof window !== 'undefined' && ['3000', '4173', '4174', '4175', '5173'].includes(window.location.port)) {
+  if (typeof window !== 'undefined' && ['3000', '3001', '3002', '4173', '4174', '4175', '5173', '5174'].includes(window.location.port)) {
     return '';
   }
   return import.meta.env?.VITE_STORE_API_URL || 'http://127.0.0.1:8001';
 }
 
 export function getBodyApiBase(): string {
-  if (typeof window !== 'undefined' && ['3000', '4173', '4174', '4175', '5173'].includes(window.location.port)) {
+  if (typeof window !== 'undefined' && ['3000', '3001', '3002', '4173', '4174', '4175', '5173', '5174'].includes(window.location.port)) {
     return '';
   }
   return (

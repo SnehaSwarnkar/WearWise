@@ -12,6 +12,7 @@ Empowers apparel sellers to synthesize size-graded, physically-responsive 3D gar
 """
 
 import os
+import re
 import json
 import uuid
 import logging
@@ -36,6 +37,7 @@ from app.services.garment_platform.lifecycle_store import (
     COLL_ASSETS,
     COLL_JOBS,
     COLL_REVISIONS,
+    PUBLISHED_CATALOG_ROOT,
     VALID_TRY_ON_MODES,
     approve_revision,
     compute_try_on_capabilities,
@@ -558,10 +560,19 @@ async def upload_viewpoint_image(
         raise HTTPException(status_code=400, detail=f"Invalid roles. Allowed: {valid_roles}")
     effective_role = "both" if ("both" in parsed_roles or ("storefront_gallery" in parsed_roles and "technical_reference" in parsed_roles)) else parsed_roles[0]
 
+    # Technical construction detail photos must remain private to the seller workflow and never leak to shoppers
+    if viewpoint == "construction" and (effective_role != "technical_reference" or any(r != "technical_reference" for r in parsed_roles)):
+        raise HTTPException(
+            status_code=400,
+            detail="Technical viewpoint 'construction' must use role 'technical_reference' only (cannot use 'both' or 'storefront_gallery').",
+        )
+
     content = await file.read()
     val_res = GarmentAssetManager.validate_image_upload(file.filename or "image.jpg", content)
     if not val_res["valid"]:
         raise HTTPException(status_code=400, detail=val_res["error"])
+    if val_res.get("width", 0) < 16 or val_res.get("height", 0) < 16:
+        raise HTTPException(status_code=400, detail="Uploaded image dimensions must be at least 16x16 pixels.")
 
     storage_dir = os.path.join(os.getcwd(), "artifacts", "merchant_uploads", garment_id)
     os.makedirs(storage_dir, exist_ok=True)
@@ -603,8 +614,8 @@ async def upload_viewpoint_image(
         "images_meta": images_meta,
         "step_completed": max(garment.get("step_completed", 1), 2),
     }
-    if effective_role in ("technical_reference", "both"):
-        update_data.update(mark_downstream_stale(garment, f"Technical image '{viewpoint}' updated"))
+    if effective_role in ("storefront_gallery", "technical_reference", "both"):
+        update_data.update(mark_downstream_stale(garment, f"Garment image '{viewpoint}' ({effective_role}) updated"))
     else:
         update_data["updated_at"] = now
 
@@ -671,8 +682,8 @@ def delete_image(
         "images": images,
         "images_meta": new_meta,
     }
-    if target.get("role") in ("technical_reference", "both"):
-        update_data.update(mark_downstream_stale(garment, f"Technical image '{target.get('viewpoint')}' deleted"))
+    if target.get("role") in ("storefront_gallery", "technical_reference", "both"):
+        update_data.update(mark_downstream_stale(garment, f"Garment image '{target.get('viewpoint')}' deleted"))
     else:
         update_data["updated_at"] = datetime.now(timezone.utc).isoformat()
     mongo.update_document(COLL_GARMENTS, {"id": garment_id}, {"$set": update_data})
@@ -837,53 +848,33 @@ def ai_reconstruct_pattern(
     auth_brand_id: uuid.UUID = Depends(get_current_brand_id),
 ):
     """
-    Step 3 (Method C): Provisional AI Image Reconstruction Adapter.
-    Explicitly marked as PROVISIONAL_ADAPTER; not a full autonomous reconstruction engine.
+    Step 3 (Method C): Image-to-3D CAD pattern reconstruction endpoint.
+    Fails closed (501) unless a genuine external image-to-3D provider is configured,
+    never returning hardcoded parametric dimensions disguised as AI_RECONSTRUCTED geometry.
     """
     garment = _require_owned_garment(garment_id, auth_brand_id)
-
     images_meta = garment.get("images_meta", [])
     if not images_meta:
         raise HTTPException(
             status_code=400,
-            detail="AI pattern reconstruction requires uploaded technical images. Upload front, back and side views in Step 2 first."
+            detail="Upload garment viewpoint images in Step 2 first.",
         )
 
-    res = AIReconstructionAdapter.request_reconstruction(
-        adapter_name=payload.adapter,
-        image_records=images_meta,
-        options=payload.options,
-    )
-
-    now = datetime.now(timezone.utc).isoformat()
-    pattern_data = {
-        "pattern_mode": "ai_reconstruct",
-        "implementation_status": "PROVISIONAL_ADAPTER",
-        "is_full_reconstruction_engine": False,
-        "construction_type": "ai_approximated_tee",
-        "panels": res["generated_panels"],
-        "seam_relationships": res["seam_graph"],
-        "has_cad_data": False,
-        "provisional": True,
-        "confidence_label": "AI_RECONSTRUCTED",
-        "assumptions_note": res["assumptions_note"],
-        "adapter_metadata": res["adapter_metadata"],
-        "updated_at": now,
-    }
-
-    update_data = {
-        "pattern": pattern_data,
-        "step_completed": max(garment.get("step_completed", 1), 3),
-    }
-    update_data.update(mark_downstream_stale(garment, "AI provisional pattern applied"))
-    mongo.update_document(COLL_GARMENTS, {"id": garment_id}, {"$set": update_data})
-    garment.update(update_data)
-    return {
-        "garment": garment,
-        "reconstruction_result": res,
-        "implementation_status": "PROVISIONAL_ADAPTER",
-        "confidence_label": "AI_RECONSTRUCTED",
-    }
+    try:
+        res = AIReconstructionAdapter.request_reconstruction(
+            adapter_name=payload.adapter,
+            image_records=images_meta,
+            options=payload.options,
+        )
+    except RuntimeError:
+        raise HTTPException(
+            status_code=501,
+            detail={
+                "code": "IMAGE_TO_3D_UNAVAILABLE",
+                "message": "Image-to-3D pattern reconstruction is not active in this environment. Use Method B (parametric pattern and measurements) for 3D geometry.",
+            },
+        )
+    return res
 
 
 @router.post("/{garment_id}/measurements")
@@ -1136,82 +1127,414 @@ def get_package_manifest(
     return manifest
 
 
-@router.get("/{garment_id}/shopper-asset")
-def get_shopper_asset(garment_id: str, size: str = "M", revision: Optional[int] = Query(None)):
+PRISTINE_SEED_ID = "ww-seed-tsh-ww-crew-001"
+PRISTINE_SEED_SKU = "TSH-WW-CREW-001"
+PRISTINE_SEED_IMAGE_IDS = {"seed-front", "seed-side", "seed-closeup"}
+
+
+def _is_pristine_seed_garment(garment: Dict[str, Any]) -> bool:
+    """True only for an untouched default TSH-WW-CREW-001 Coral Pink seed record."""
+    if not garment:
+        return False
+    if garment.get("id") != PRISTINE_SEED_ID or garment.get("sku") != PRISTINE_SEED_SKU:
+        return False
+    if int(garment.get("revision") or 1) > 1:
+        return False
+    if garment.get("size_variants") or garment.get("texture_provenance"):
+        return False
+    if garment.get("downstream_stale") or garment.get("draft_dirty"):
+        return False
+    cv = str(garment.get("color_variant") or "").strip().lower()
+    if cv and "coral" not in cv and "pink" not in cv:
+        return False
+    imgs = garment.get("images_meta") or []
+    return len(imgs) <= len(PRISTINE_SEED_IMAGE_IDS) and all(
+        im.get("id") in PRISTINE_SEED_IMAGE_IDS and str(im.get("url") or "").startswith("/garments/")
+        for im in imgs
+    )
+
+
+def _sanitize_shopper_texture_provenance(raw_prov: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """Return customer-safe appearance provenance without private paths or internal audit hashes."""
+    if not isinstance(raw_prov, dict):
+        return None
+    safe_panels = {}
+    for panel_name, info in (raw_prov.get("panel_provenance") or {}).items():
+        if not isinstance(info, dict):
+            continue
+        safe_panels[panel_name] = {
+            "mapping_mode": info.get("mapping_mode"),
+            "source_viewpoint": info.get("source_viewpoint"),
+            "fallback_reason": info.get("fallback_reason"),
+        }
+    return {
+        "atlas_mode": raw_prov.get("atlas_mode"),
+        "uv_layout_mode": raw_prov.get("uv_layout_mode"),
+        "geometry_source": raw_prov.get("geometry_source", "parametric_pattern_and_measurements"),
+        "geometry_reconstructed_from_photos": bool(raw_prov.get("geometry_reconstructed_from_photos", False)),
+        "uv_layout_shared_torso_sleeves": bool(raw_prov.get("uv_layout_shared_torso_sleeves", False)),
+        "panel_provenance": safe_panels,
+        "unused_storefront_views": [
+            {"viewpoint": v.get("viewpoint"), "reason": v.get("reason")}
+            for v in (raw_prov.get("unused_storefront_views") or [])
+            if isinstance(v, dict)
+        ],
+        "excluded_technical_count": len(raw_prov.get("excluded_technical_only_images") or []),
+        "color_variant_used": raw_prov.get("color_variant_used"),
+        "texture_disclaimer": raw_prov.get("texture_disclaimer"),
+    }
+
+
+def _get_verified_revision_doc(garment_id: Optional[str], revision: int) -> Optional[Dict[str, Any]]:
+    """Fetch an immutable revision snapshot only when it matches the requested revision number."""
+    if not garment_id:
+        return None
+    rev_doc = get_revision_doc(garment_id, int(revision))
+    if not rev_doc or int(rev_doc.get("revision") or -1) != int(revision):
+        return None
+    return rev_doc
+
+
+def _path_matches_revision(path_str: str, pub_rev: int) -> bool:
+    """Reject candidate paths whose explicit revision marker contradicts pub_rev."""
+    name = os.path.basename(path_str)
+    rev_match = re.search(r"_rev(\d+)\.glb$", name, re.IGNORECASE)
+    if rev_match and int(rev_match.group(1)) != int(pub_rev):
+        return False
+    parent_name = Path(path_str).parent.name
+    dir_match = re.fullmatch(r"rev_(\d+)", parent_name, re.IGNORECASE)
+    if dir_match and int(dir_match.group(1)) != int(pub_rev):
+        return False
+    return True
+
+
+def _load_disk_manifest(sku: Optional[str], pub_rev: int) -> Optional[Dict[str, Any]]:
+    if not sku:
+        return None
+    manifest_path = PUBLISHED_CATALOG_ROOT / str(sku) / f"rev_{int(pub_rev)}" / f"{sku}_rev{int(pub_rev)}_manifest.json"
+    if not manifest_path.is_file():
+        return None
+    try:
+        data = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    if not isinstance(data, dict):
+        return None
+    m_rev = data.get("garment_revision") if data.get("garment_revision") is not None else data.get("revision")
+    if m_rev is not None and int(m_rev) != int(pub_rev):
+        return None
+    return data
+
+
+def _resolve_published_binary_snapshot(
+    garment: Dict[str, Any],
+    pub_rev: int,
+    sz: str,
+    rev_doc: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
     """
-    Shopper-facing gateway: strictly verifies that asset is published in Commerce catalog,
-    rejects unapproved/stale revisions (fail-closed), and returns full digital twin metadata.
+    Resolve and checksum-validate the binary GLB strictly belonging to pub_rev.
+    Never consults mutable top-level garment.size_variants (which can belong to a newer draft).
     """
+    rev_num = int(pub_rev)
+    garment_id = garment.get("id")
+    sku = garment.get("sku") or garment_id
+
+    if rev_doc is None or int(rev_doc.get("revision") or -1) != rev_num:
+        rev_doc = _get_verified_revision_doc(garment_id, rev_num)
+
+    rev_variants = (rev_doc or {}).get("size_variants") or {}
+    rev_sv = rev_variants.get(sz)
+    if not isinstance(rev_sv, dict):
+        rev_sv = None
+
+    ast = None
+    if garment_id:
+        raw_ast = mongo.find_document(
+            COLL_ASSETS,
+            {"garment_id": garment_id, "revision": rev_num, "size": sz},
+        )
+        if (
+            raw_ast
+            and raw_ast.get("garment_id") == garment_id
+            and int(raw_ast.get("revision") or -1) == rev_num
+            and str(raw_ast.get("size") or "").upper() == sz
+        ):
+            ast = raw_ast
+
+    manifest_doc = None
+    if garment_id:
+        raw_manifest = mongo.find_document(
+            COLL_MANIFESTS,
+            {"garment_id": garment_id, "revision": rev_num},
+        )
+        if raw_manifest:
+            m_rev = raw_manifest.get("garment_revision") if raw_manifest.get("garment_revision") is not None else raw_manifest.get("revision")
+            if m_rev is None or int(m_rev) == rev_num:
+                manifest_doc = raw_manifest
+
+    disk_manifest = _load_disk_manifest(sku, rev_num)
+    effective_manifest = manifest_doc or disk_manifest
+
+    expected_shas = set()
+    for val in (
+        (ast or {}).get("sha256"),
+        (rev_sv or {}).get("sha256"),
+        ((rev_doc or {}).get("asset_checksums") or {}).get(sz),
+        (((rev_doc or {}).get("qa_report") or {}).get("asset_sha256_map") or {}).get(sz),
+        ((manifest_doc or {}).get("asset_sha256_checksums") or {}).get(sz),
+        ((manifest_doc or {}).get("asset_sha256_checksums") or {}).get(f"glb_size_{sz}"),
+        ((disk_manifest or {}).get("asset_sha256_checksums") or {}).get(sz),
+        ((disk_manifest or {}).get("asset_sha256_checksums") or {}).get(f"glb_size_{sz}"),
+    ):
+        if isinstance(val, str) and val.strip():
+            expected_shas.add(val.strip().lower())
+
+    default_filename = f"{sku}_{sz}_rev{rev_num}.glb" if sku else f"{garment_id}_{sz}_rev{rev_num}.glb"
+    rev_glb_name = Path(str(rev_sv["glb_file"])).name if (rev_sv and rev_sv.get("glb_file")) else None
+
+    if len(expected_shas) > 1:
+        return {
+            "status": "checksum_failed",
+            "reason": f"Conflicting SHA-256 checksums recorded for revision {rev_num} size {sz}.",
+            "path": None,
+            "sha256": None,
+            "filename": rev_glb_name or default_filename,
+            "rev_sv": rev_sv,
+            "ast": ast,
+            "manifest": effective_manifest,
+        }
+    if not expected_shas:
+        return {
+            "status": "checksum_missing",
+            "reason": f"Published asset checksum record missing for revision {rev_num} size {sz}.",
+            "path": None,
+            "sha256": None,
+            "filename": rev_glb_name or default_filename,
+            "rev_sv": rev_sv,
+            "ast": ast,
+            "manifest": effective_manifest,
+        }
+
+    expected_sha = next(iter(expected_shas))
+
+    candidates: List[str] = []
+    if sku:
+        pub_catalog_dir = PUBLISHED_CATALOG_ROOT / str(sku) / f"rev_{rev_num}"
+        candidates.append(str(pub_catalog_dir / default_filename))
+        if rev_glb_name and rev_glb_name != default_filename:
+            candidates.append(str(pub_catalog_dir / rev_glb_name))
+
+    if rev_doc and rev_doc.get("published_dir"):
+        pub_dir = Path(str(rev_doc["published_dir"]))
+        candidates.append(str(pub_dir / (rev_glb_name or default_filename)))
+
+    if ast and ast.get("storage_path"):
+        candidates.append(str(ast["storage_path"]))
+
+    if rev_sv and rev_sv.get("storage_path"):
+        candidates.append(str(rev_sv["storage_path"]))
+
+    if rev_doc and rev_doc.get("storage_dir"):
+        candidates.append(str(Path(str(rev_doc["storage_dir"])) / (rev_glb_name or default_filename)))
+
+    seen: set = set()
+    for cand in candidates:
+        norm_cand = os.path.normpath(cand)
+        if norm_cand in seen:
+            continue
+        seen.add(norm_cand)
+        if not os.path.isfile(cand):
+            continue
+        if not _path_matches_revision(cand, rev_num):
+            continue
+        actual_sha = (GarmentAssetManager.compute_sha256(cand) or "").strip().lower()
+        if not actual_sha or actual_sha != expected_sha:
+            return {
+                "status": "checksum_failed",
+                "reason": f"Published asset checksum validation failed for revision {rev_num} size {sz}.",
+                "path": None,
+                "sha256": None,
+                "filename": os.path.basename(cand),
+                "rev_sv": rev_sv,
+                "ast": ast,
+                "manifest": effective_manifest,
+            }
+        return {
+            "status": "ok",
+            "reason": None,
+            "path": cand,
+            "sha256": actual_sha,
+            "filename": (ast or {}).get("glb_file") or rev_glb_name or os.path.basename(cand),
+            "rev_sv": rev_sv,
+            "ast": ast,
+            "manifest": effective_manifest,
+        }
+
+    return {
+        "status": "missing",
+        "reason": f"Published binary missing on disk for revision {rev_num} size {sz}.",
+        "path": None,
+        "sha256": None,
+        "filename": rev_glb_name or default_filename,
+        "rev_sv": rev_sv,
+        "ast": ast,
+        "manifest": effective_manifest,
+    }
+
+
+def _resolve_published_binary_path(
+    garment: Dict[str, Any],
+    pub_rev: int,
+    sz: str,
+    rev_doc: Optional[Dict[str, Any]] = None,
+) -> Optional[str]:
+    """Locate and checksum-validate the published binary GLB belonging strictly to pub_rev."""
+    resolved = _resolve_published_binary_snapshot(garment, pub_rev, sz, rev_doc=rev_doc)
+    return resolved["path"] if resolved.get("status") == "ok" else None
+
+
+def _resolve_shopper_publication_context(
+    garment_id: str,
+    size: str,
+    revision: Optional[int],
+) -> Dict[str, Any]:
+    """Shared shopper publication & revision validation for both metadata and binary endpoints."""
+    sz = (size or "M").strip().upper()
     garment = mongo.find_document(COLL_GARMENTS, {"id": garment_id, "is_deleted": False})
     if not garment:
         garment = mongo.find_document(COLL_GARMENTS, {"sku": garment_id, "is_deleted": False})
-    if not garment and garment_id == "TSH-WW-CREW-001":
+    if not garment and garment_id == PRISTINE_SEED_SKU:
         garment = _create_seed_garment(DEFAULT_BRAND_ID)
     if not garment:
         raise HTTPException(status_code=404, detail=f"Garment {garment_id} not found")
 
-    if garment.get("status") != "published":
+    explicit_pub_rev = garment.get("published_revision")
+    pub_rev_raw = explicit_pub_rev or garment.get("active_revision") or garment.get("revision")
+    pub_rev = int(pub_rev_raw) if pub_rev_raw is not None else 1
+    rev_doc = _get_verified_revision_doc(garment.get("id"), pub_rev) if (garment.get("id") and pub_rev_raw is not None) else None
+
+    if explicit_pub_rev is not None and not _is_pristine_seed_garment(garment):
+        if not rev_doc or rev_doc.get("status") != "PUBLISHED":
+            rev_status = rev_doc.get("status") if rev_doc else "MISSING"
+            raise HTTPException(
+                status_code=403,
+                detail=f"Access denied: Garment {garment_id} published revision {pub_rev} is not PUBLISHED (status='{rev_status}').",
+            )
+    elif garment.get("status") != "published":
         raise HTTPException(
             status_code=403,
-            detail=f"Access denied: Garment {garment_id} is in status '{garment.get('status')}' and has not been approved and published for shoppers."
+            detail=f"Access denied: Garment {garment_id} is in status '{garment.get('status')}' and has not been approved and published for shoppers.",
         )
 
-    pub_rev = garment.get("published_revision") or garment.get("revision")
-    if revision is not None and pub_rev is not None and int(revision) != int(pub_rev):
+    try_on_mode = str(garment.get("try_on_mode") or "IMAGE_AND_THREE_D").upper()
+    rev_gen_mode = str((rev_doc or {}).get("generation_mode") or "").upper()
+    if try_on_mode == "IMAGE_ONLY" or rev_gen_mode == "IMAGE_ONLY":
+        raise HTTPException(
+            status_code=403,
+            detail=f"Interactive 3D Try-On is disabled for '{garment.get('sku', garment_id)}' (seller configured IMAGE_ONLY).",
+        )
+
+    if revision is not None and int(revision) != int(pub_rev):
         raise HTTPException(
             status_code=409,
-            detail=f"Revision mismatch: requested revision {revision}, but published revision is {pub_rev}."
+            detail=f"Revision mismatch: requested revision {revision}, but published revision is {pub_rev}.",
         )
 
-    size_variants = garment.get("size_variants", {})
-    sv = size_variants.get(size)
-    raw_fab = garment.get("fabric_properties") or {}
-    fabric_props = {**raw_fab, "id": raw_fab.get("id") or raw_fab.get("preset_id") or "cotton_waffle_knit_240gsm"}
-    measurements = garment.get("measurements") or {}
-    qa_report = garment.get("qa_report") or {}
+    return {
+        "garment": garment,
+        "sz": sz,
+        "pub_rev": pub_rev,
+        "rev_doc": rev_doc,
+    }
 
-    if sv and sv.get("asset_url"):
-        rev_q = pub_rev if pub_rev is not None else 1
+
+@router.get("/{garment_id}/shopper-asset")
+def get_shopper_asset(garment_id: str, size: str = "M", revision: Optional[int] = Query(None)):
+    """
+    Shopper-facing gateway: strictly verifies that asset is published in Commerce catalog,
+    resolves only the authoritative pub_rev snapshot with checksum validation,
+    and never substitutes a newer draft or the Coral Pink prototype GLB.
+    """
+    ctx = _resolve_shopper_publication_context(garment_id, size, revision)
+    garment = ctx["garment"]
+    sz = ctx["sz"]
+    pub_rev = ctx["pub_rev"]
+    rev_doc = ctx["rev_doc"]
+
+    is_current_draft_same_rev = int(garment.get("revision") or 1) == pub_rev and not rev_doc
+    raw_fab = (rev_doc or {}).get("material_profile") or garment.get("fabric_properties") or {}
+    fabric_props = {**raw_fab, "id": raw_fab.get("id") or raw_fab.get("preset_id") or "cotton_waffle_knit_240gsm"}
+    measurements = (rev_doc or {}).get("measurements") or garment.get("measurements") or {}
+    qa_report = (rev_doc or {}).get("qa_report") or (garment.get("qa_report") if is_current_draft_same_rev else {}) or {}
+    tex_prov = _sanitize_shopper_texture_provenance(
+        (rev_doc or {}).get("texture_provenance")
+        if (rev_doc is not None and rev_doc.get("texture_provenance") is not None)
+        else (garment.get("texture_provenance") if int(garment.get("revision") or 1) == pub_rev else None)
+    )
+
+    resolved = _resolve_published_binary_snapshot(garment, pub_rev, sz, rev_doc=rev_doc)
+    if resolved["status"] == "ok":
+        rev_variants = (rev_doc or {}).get("size_variants") or {}
+        manifest_sizes = (resolved.get("manifest") or {}).get("available_sizes")
+        avail_sizes = manifest_sizes or (list(rev_variants.keys()) if rev_variants else None) or garment.get("available_sizes") or ["S", "M", "L"]
         return {
             "garment_id": garment.get("id"),
             "sku": garment.get("sku"),
             "name": garment.get("name"),
+            "color_variant": garment.get("color_variant"),
             "status": "published",
             "revision": pub_rev,
-            "version": garment.get("published_version", "v1.0"),
-            "size": size,
-            "available_sizes": garment.get("available_sizes", list(size_variants.keys())),
-            "asset_url": f"/api/v1/merchant/garments/{garment.get('id')}/shopper-asset/{size.upper()}?revision={rev_q}",
-            "sha256": sv.get("sha256"),
+            "version": garment.get("published_version", f"v{pub_rev}.0"),
+            "size": sz,
+            "available_sizes": avail_sizes,
+            "asset_url": f"/api/v1/merchant/garments/{garment.get('id')}/shopper-asset/{sz}?revision={pub_rev}",
+            "sha256": resolved["sha256"],
             "fabric_profile": fabric_props,
-            "measurements": measurements.get(size, measurements),
+            "measurements": measurements.get(sz, measurements),
             "all_size_measurements": measurements,
+            "texture_provenance": tex_prov,
             "qa_status": qa_report.get("overall_status", "UNKNOWN"),
         }
 
-    mesh_assets = garment.get("mesh_assets", {})
-    size_asset = mesh_assets.get(size)
-    if garment.get("sku") == "TSH-WW-CREW-001":
-        size_asset = f"/api/v1/merchant/garments/prototype-preview/TSH-WW-CREW-001/assets/{size.upper()}?revision=rev3"
-    if not size_asset:
-        raise HTTPException(status_code=404, detail=f"Size variant {size} not found in published garment")
+    # Only unmodified pristine seed TSH-WW-CREW-001 may fall back to the built-in Coral Pink rev3 prototype.
+    if (
+        resolved["status"] != "checksum_failed"
+        and _is_pristine_seed_garment(garment)
+        and sz in set(garment.get("available_sizes") or ["S", "M", "L"])
+    ):
+        return {
+            "garment_id": garment.get("id"),
+            "sku": garment.get("sku"),
+            "name": garment.get("name"),
+            "color_variant": garment.get("color_variant"),
+            "status": "published",
+            "revision": pub_rev or 1,
+            "version": garment.get("published_version", "v1.0"),
+            "size": sz,
+            "available_sizes": garment.get("available_sizes", ["S", "M", "L"]),
+            "asset_url": f"/api/v1/merchant/garments/prototype-preview/TSH-WW-CREW-001/assets/{sz}?revision=rev3",
+            "texture_url": (garment.get("mesh_assets") or {}).get("texture_atlas"),
+            "fabric_profile": fabric_props,
+            "measurements": measurements.get(sz, measurements),
+            "all_size_measurements": measurements,
+            "texture_provenance": {
+                "atlas_mode": "prototype_default_atlas",
+                "uv_layout_mode": "disjoint_7_panel_v2",
+                "geometry_source": "parametric_pattern_and_measurements",
+                "geometry_reconstructed_from_photos": False,
+                "texture_disclaimer": "Default Coral Pink prototype sample for unmodified TSH-WW-CREW-001.",
+            },
+            "qa_status": qa_report.get("overall_status", "UNKNOWN"),
+        }
 
-    return {
-        "garment_id": garment.get("id"),
-        "sku": garment.get("sku"),
-        "name": garment.get("name"),
-        "status": "published",
-        "revision": pub_rev,
-        "version": garment.get("published_version", "v1.0"),
-        "size": size,
-        "available_sizes": garment.get("available_sizes", ["S", "M", "L"]),
-        "asset_url": size_asset,
-        "texture_url": mesh_assets.get("texture_atlas"),
-        "fabric_profile": fabric_props,
-        "measurements": measurements.get(size, measurements),
-        "all_size_measurements": measurements,
-        "qa_status": qa_report.get("overall_status", "UNKNOWN"),
-    }
+    raise HTTPException(
+        status_code=404,
+        detail=(
+            f"Published 3D garment asset unavailable for SKU '{garment.get('sku', garment_id)}' "
+            f"size '{sz}' (revision {pub_rev}): {resolved.get('reason') or 'missing or unvalidated.'}"
+        ),
+    )
 
 
 @router.get("/{garment_id}/shopper-asset/{size}")
@@ -1220,44 +1543,28 @@ def get_shopper_published_asset_binary(
     size: str,
     revision: Optional[int] = Query(None),
 ):
-    """Streams published glTF 2.0 binary payload for shoppers after verifying published status."""
-    garment = mongo.find_document(COLL_GARMENTS, {"id": garment_id, "is_deleted": False})
-    if not garment:
-        garment = mongo.find_document(COLL_GARMENTS, {"sku": garment_id, "is_deleted": False})
-    if not garment and garment_id == "TSH-WW-CREW-001":
-        garment = _create_seed_garment(DEFAULT_BRAND_ID)
-    if not garment:
-        raise HTTPException(status_code=404, detail=f"Garment {garment_id} not found")
-    if garment.get("status") != "published":
-        raise HTTPException(
-            status_code=403,
-            detail=f"Access denied: Garment {garment_id} is not published for shoppers.",
-        )
+    """Streams checksum-validated glTF 2.0 binary payload strictly belonging to pub_rev."""
+    ctx = _resolve_shopper_publication_context(garment_id, size, revision)
+    garment = ctx["garment"]
+    sz = ctx["sz"]
+    pub_rev = ctx["pub_rev"]
+    rev_doc = ctx["rev_doc"]
 
-    pub_rev = garment.get("published_revision") or garment.get("revision") or 1
-    if revision is not None and int(revision) != int(pub_rev):
+    resolved = _resolve_published_binary_snapshot(garment, pub_rev, sz, rev_doc=rev_doc)
+    if resolved["status"] != "ok" or not resolved.get("path"):
         raise HTTPException(
-            status_code=409,
-            detail=f"Revision mismatch: requested revision {revision}, but published revision is {pub_rev}.",
+            status_code=404,
+            detail=(
+                f"Published asset binary unavailable for SKU '{garment.get('sku', garment_id)}' "
+                f"size '{sz}' (revision {pub_rev}): {resolved.get('reason') or 'missing or unvalidated.'}"
+            ),
         )
-
-    sz = size.upper()
-    ast = mongo.find_document(
-        COLL_ASSETS,
-        {"garment_id": garment.get("id"), "revision": int(pub_rev), "size": sz},
-    )
-    fpath = (ast or {}).get("storage_path")
-    if not fpath:
-        sv = (garment.get("size_variants") or {}).get(sz) or {}
-        fpath = sv.get("storage_path")
-    if not fpath or not os.path.exists(fpath):
-        raise HTTPException(status_code=404, detail=f"Published asset binary missing for size {sz}")
 
     return FileResponse(
-        path=fpath,
+        path=resolved["path"],
         media_type="model/gltf-binary",
-        filename=(ast or {}).get("glb_file", f"{garment.get('sku', garment_id)}_{sz}_rev{pub_rev}.glb"),
-        headers={"Cache-Control": "public, max-age=300", "ETag": f'"{(ast or {}).get("sha256", "")}"'},
+        filename=resolved["filename"],
+        headers={"Cache-Control": "public, max-age=300", "ETag": f'"{resolved["sha256"]}"'},
     )
 
 

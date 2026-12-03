@@ -3,7 +3,7 @@ import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import { apiClient } from '../../api/client';
-import { ClothSimulator, FABRIC_PROFILES } from './ClothSimulator';
+import { ClothSimulator, SimulatorCapabilities } from './ClothSimulator';
 import {
   Maximize2,
   RotateCw,
@@ -201,6 +201,7 @@ export const AvatarViewer: React.FC<AvatarViewerProps> = ({
     qaSource: string;
   } | null>(null);
   const [garmentLoadError, setGarmentLoadError] = useState<string | null>(null);
+  const [simCapabilities, setSimCapabilities] = useState<SimulatorCapabilities | null>(null);
   const [copiedSha, setCopiedSha] = useState(false);
 
   // Extract avatar ID from assetUrl if avatarId is not explicitly provided
@@ -295,9 +296,23 @@ export const AvatarViewer: React.FC<AvatarViewerProps> = ({
     floor.receiveShadow = true;
     scene.add(floor);
 
-    // 7. Animation loop
+    // 7. Animation loop (steps welded XPBD solver & controls smoothly)
+    let lastTime = performance.now();
+    let hudTick = 0;
     const animate = () => {
       animFrameIdRef.current = requestAnimationFrame(animate);
+      const now = performance.now();
+      const dt = Math.min(0.033, Math.max(0.001, (now - lastTime) / 1000));
+      lastTime = now;
+
+      if (typeof (simulatorRef.current as any)?.step === 'function') {
+        (simulatorRef.current as any).step(dt);
+        hudTick += 1;
+        if (hudTick % 12 === 0 && typeof (simulatorRef.current as any)?.getCapabilities === 'function') {
+          setSimCapabilities((simulatorRef.current as any).getCapabilities());
+        }
+      }
+
       if (controlsRef.current) {
         controlsRef.current.autoRotate = autoRotate;
         controlsRef.current.autoRotateSpeed = 2.0;
@@ -428,6 +443,9 @@ export const AvatarViewer: React.FC<AvatarViewerProps> = ({
             if (armAngle > 0) {
               simulatorRef.current.setArmElevation(armAngle);
             }
+            if (typeof (simulatorRef.current as any)?.getCapabilities === 'function') {
+              setSimCapabilities((simulatorRef.current as any).getCapabilities());
+            }
 
             // Dynamically fit camera framing to model bounding box & overlay clearance
             fitCameraToModel(model);
@@ -495,6 +513,9 @@ export const AvatarViewer: React.FC<AvatarViewerProps> = ({
     setGarmentMetrics(null);
     setGarmentLoadError(null);
     const loader = new GLTFLoader();
+    if (typeof (loader as any).setWithCredentials === 'function') {
+      (loader as any).setWithCredentials(true);
+    }
     loader.load(
       garmentUrl,
       (gltf) => {
@@ -562,6 +583,9 @@ export const AvatarViewer: React.FC<AvatarViewerProps> = ({
         simulatorRef.current.bindGarment(garment);
         if (armAngle > 0) {
           simulatorRef.current.setArmElevation(armAngle);
+        }
+        if (typeof (simulatorRef.current as any)?.getCapabilities === 'function') {
+          setSimCapabilities((simulatorRef.current as any).getCapabilities());
         }
       },
       undefined,
@@ -774,6 +798,41 @@ export const AvatarViewer: React.FC<AvatarViewerProps> = ({
             }}
           >
             <strong>Garment Unavailable:</strong> {garmentUnavailableError || garmentLoadError}
+          </div>
+        )}
+        {simCapabilities && !simCapabilities.hasRiggedAvatar && armAngle > 0 && (
+          <div
+            data-testid="unrigged-motion-warning"
+            style={{
+              background: 'rgba(120, 53, 15, 0.92)',
+              border: '1px solid #f59e0b',
+              borderRadius: '6px',
+              padding: '6px 10px',
+              fontSize: '11px',
+              color: '#fde68a',
+              pointerEvents: 'auto',
+            }}
+          >
+            <strong>Articulation Unavailable:</strong> {simCapabilities.statusNote}
+          </div>
+        )}
+        {simCapabilities?.hasRiggedAvatar && simCapabilities.strainSummary && garmentMetrics && (
+          <div
+            data-testid="relative-deformation-hud"
+            style={{
+              background: 'rgba(15, 23, 42, 0.85)',
+              border: '1px solid rgba(56, 189, 248, 0.35)',
+              borderRadius: '6px',
+              padding: '5px 10px',
+              fontSize: '11px',
+              color: '#cbd5e1',
+              pointerEvents: 'auto',
+            }}
+          >
+            <strong>Relative Mesh Deformation ({simCapabilities.boundMeshes} panels):</strong>{' '}
+            Underarms {simCapabilities.strainSummary.underarmsPct.toFixed(1)}% · Max Δ{' '}
+            {simCapabilities.strainSummary.maxTensionPct.toFixed(1)}%{' '}
+            <span style={{ color: '#94a3b8' }}>(simulated edge change only)</span>
           </div>
         )}
       </div>

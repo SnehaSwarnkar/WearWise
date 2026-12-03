@@ -369,6 +369,7 @@ class ParametricPatternBuilder:
         pocket_height_cm: Optional[float] = None,
         fabric_profile: Optional[Dict[str, Any]] = None,
         sku: str = "TSH-WW-CREW-001",
+        texture_atlas_path: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
         Builds pattern-authored 3D garment geometry from 7 explicit 2D panels
@@ -380,6 +381,7 @@ class ParametricPatternBuilder:
         build_res = PatternGarmentBuilder.build_garment(
             measurements=measurements,
             size_label=size_label,
+            texture_atlas_path=texture_atlas_path,
             out_glb=out_glb,
             panels_svg_dir=panels_svg_dir,
             collar_type=collar_type,
@@ -437,8 +439,10 @@ class ParametricPatternBuilder:
 
 class AIReconstructionAdapter:
     """
-    Method C: Replaceable AI-Assisted pattern reconstruction adapter interface (SwiftTailor / ReWeaver).
-    Synthesizes provisional CAD panel geometry from multi-view photographs.
+    Method C: Image-to-3D CAD pattern reconstruction interface.
+    Fails closed when no genuine multi-view vision-to-CAD reconstruction model
+    is configured, instead of returning hardcoded standard measurements under an
+    AI_RECONSTRUCTED label.
     """
 
     @classmethod
@@ -448,21 +452,8 @@ class AIReconstructionAdapter:
         image_records: Optional[List[Dict[str, Any]]] = None,
         options: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
-        """Provisional AI inference adapter proposing parametric pattern dimensions."""
-        panels = ParametricPatternBuilder.synthesize_panels(STANDARD_BOXY_CREW_MEASUREMENTS["M"])
-        seams = ParametricPatternBuilder.generate_seam_relationships(has_pocket=True)
-
-        return {
-            "adapter_name": adapter_name,
-            "confidence_label": "AI_RECONSTRUCTED",
-            "confidence_score": 0.82,
-            "generated_panels": panels,
-            "seam_graph": seams,
-            "proposed_construction": "boxy_drop_shoulder",
-            "assumptions_note": "PROVISIONAL AI RECONSTRUCTION: Inferred from multi-view photography. Verified pattern dimensions require merchant review prior to publication.",
-            "adapter_metadata": {
-                "model": "SwiftTailor-Vision-v1.4",
-                "processed_images": len(image_records) if image_records else 3,
-                "timestamp": datetime.now(timezone.utc).isoformat(),
-            },
-        }
+        # Never expose WEARWISE_IMAGE_TO_3D_ENDPOINT or any configured URL/credential in error messages.
+        raise RuntimeError(
+            "IMAGE_TO_3D_UNAVAILABLE: No active image-to-3D pattern reconstruction provider is supported "
+            "in this environment. Use Method B (parametric pattern and measurements) for 3D geometry."
+        )

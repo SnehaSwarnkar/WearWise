@@ -52,6 +52,11 @@ describe('Phase 11.5 Simplified Shopper & Seller UX', () => {
         asset_url: '/api/v1/merchant/garments/g-1/revisions/1/assets/M',
         fabric_profile: { id: 'cotton_waffle_knit_240gsm', name: 'Cotton Waffle Knit (240 GSM)', gsm: 240 },
         measurements: { chest_circumference_cm: 104, waist_circumference_cm: 100, shoulder_width_cm: 46 },
+        all_size_measurements: {
+          S: { chest_circumference_cm: 96, waist_circumference_cm: 92, shoulder_width_cm: 43 },
+          M: { chest_circumference_cm: 104, waist_circumference_cm: 100, shoulder_width_cm: 46 },
+          L: { chest_circumference_cm: 112, waist_circumference_cm: 108, shoulder_width_cm: 49 },
+        },
       }),
     }) as any;
   });

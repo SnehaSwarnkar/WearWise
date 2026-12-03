@@ -2,8 +2,7 @@ import { useEffect, useState } from "react";
 import "./Wardrobe.css";
 import Header from "./Header";
 import { getWardrobe, uploadClothes, deleteWardrobeItem } from "../api/wardrobe";
-
-const BASE_URL = import.meta.env.VITE_API_URL || "http://localhost:8000";
+import { getStoreApiBase } from "../api/client";
 
 function Wardrobe() {
   const [items, setItems] = useState([]);
@@ -136,7 +135,7 @@ function Wardrobe() {
                   <img
                     src={
                       item.image_url?.startsWith("/uploads")
-                        ? `${BASE_URL}${item.image_url}`
+                        ? `${getStoreApiBase()}${item.image_url}`
                         : item.image_url || item.image
                     }
                     alt={item.name}

@@ -18,6 +18,7 @@ from app.services.errors import (
     ConflictError,
     ValidationError,
 )
+from app.domain.exceptions.base import DomainError
 
 
 def make_error_envelope(
@@ -99,6 +100,18 @@ async def validation_error_handler(request: Request, exc: RequestValidationError
     content = make_error_envelope(
         code="REQUEST_VALIDATION_ERROR",
         message="Request payload validation failed.",
+        status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+        details=details,
+    )
+    return JSONResponse(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, content=content)
+
+
+async def domain_error_handler(request: Request, exc: DomainError) -> JSONResponse:
+    """Maps domain/BICE invariant validation failures to structured 422 responses instead of 500."""
+    details = [{"key": k, "value": v} for k, v in (exc.details or {}).items()]
+    content = make_error_envelope(
+        code="DOMAIN_VALIDATION_ERROR",
+        message=exc.message,
         status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
         details=details,
     )

@@ -35,7 +35,7 @@ export const ConsumerAvatarViewport: React.FC<ConsumerAvatarViewportProps> = ({
 
   const [isUpdating, setIsUpdating] = useState(false);
   const [hasModel, setHasModel] = useState(false);
-  const [loadFailed, setLoadFailed] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
 
   // Mount persistent Three.js stage once
   useEffect(() => {
@@ -49,7 +49,7 @@ export const ConsumerAvatarViewport: React.FC<ConsumerAvatarViewportProps> = ({
     const w = el.clientWidth || 520;
     const h = typeof height === 'number' ? height : el.clientHeight || 480;
     const camera = new THREE.PerspectiveCamera(40, w / h, 0.05, 40);
-    camera.position.set(0, 1.08, 2.35);
+    camera.position.set(0, 0.92, 2.85);
     cameraRef.current = camera;
 
     let renderer: THREE.WebGLRenderer;
@@ -146,7 +146,7 @@ export const ConsumerAvatarViewport: React.FC<ConsumerAvatarViewportProps> = ({
 
     const seq = ++requestSeqRef.current;
     setIsUpdating(true);
-    setLoadFailed(false);
+    setLoadError(null);
 
     const resolvedUrl =
       assetUrl.startsWith('http') || assetUrl.startsWith('/api/')
@@ -163,8 +163,17 @@ export const ConsumerAvatarViewport: React.FC<ConsumerAvatarViewportProps> = ({
       headers: devAuthHeaderProvider.getAuthHeaders(),
       cache: 'no-store',
     })
-      .then((res) => {
-        if (!res.ok) throw new Error('Unable to load avatar preview');
+      .then(async (res) => {
+        if (!res.ok) {
+          let detail = `${res.status} ${res.statusText}`;
+          try {
+            const payload = await res.json();
+            detail = payload?.error?.message || payload?.detail || detail;
+          } catch {
+            // ignore non-JSON body
+          }
+          throw new Error(`Avatar asset request failed (${detail})`);
+        }
         return res.arrayBuffer();
       })
       .then((buf) => {
@@ -215,21 +224,25 @@ export const ConsumerAvatarViewport: React.FC<ConsumerAvatarViewportProps> = ({
             setIsUpdating(false);
 
             if (controlsRef.current && cameraRef.current && size.y > 0.5) {
-              controlsRef.current.target.set(0, size.y * 0.53, 0);
+              const targetY = size.y * 0.50;
+              const camDist = Math.max(2.65, size.y * 1.72);
+              cameraRef.current.position.set(0, size.y * 0.54, camDist);
+              controlsRef.current.target.set(0, targetY, 0);
               controlsRef.current.update();
             }
           },
-          () => {
+          (err) => {
             if (seq === requestSeqRef.current) {
-              setLoadFailed(true);
+              const parseMsg = err instanceof Error ? err.message : (err as { message?: string } | null)?.message;
+              setLoadError(`Unable to parse 3D avatar model (${parseMsg || 'invalid GLB'}).`);
               setIsUpdating(false);
             }
           }
         );
       })
-      .catch(() => {
+      .catch((err) => {
         if (seq === requestSeqRef.current) {
-          setLoadFailed(true);
+          setLoadError((err as Error)?.message || 'Unable to load 3D avatar model.');
           setIsUpdating(false);
         }
       });
@@ -237,8 +250,19 @@ export const ConsumerAvatarViewport: React.FC<ConsumerAvatarViewportProps> = ({
 
   const handleResetView = () => {
     if (!cameraRef.current || !controlsRef.current) return;
-    cameraRef.current.position.set(0, 1.08, 2.35);
-    controlsRef.current.target.set(0, 0.92, 0);
+    let targetY = 0.88;
+    let camDist = 2.85;
+    if (modelGroupRef.current) {
+      const box = new THREE.Box3().setFromObject(modelGroupRef.current);
+      const size = new THREE.Vector3();
+      box.getSize(size);
+      if (size.y > 0.5) {
+        targetY = size.y * 0.50;
+        camDist = Math.max(2.65, size.y * 1.72);
+      }
+    }
+    cameraRef.current.position.set(0, targetY * 1.08, camDist);
+    controlsRef.current.target.set(0, targetY, 0);
     controlsRef.current.update();
   };
 
@@ -306,7 +330,7 @@ export const ConsumerAvatarViewport: React.FC<ConsumerAvatarViewportProps> = ({
         </div>
       )}
 
-      {loadFailed && (
+      {loadError && (
         <div
           style={{
             position: 'absolute',
@@ -321,7 +345,7 @@ export const ConsumerAvatarViewport: React.FC<ConsumerAvatarViewportProps> = ({
             fontWeight: 700,
           }}
         >
-          We could not display the 3D model preview right now. Please click Regenerate Preview.
+          {loadError}
         </div>
       )}
 

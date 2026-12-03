@@ -53,13 +53,14 @@ class GarmentAssetManager:
             }
         try:
             with Image.open(io.BytesIO(content)) as img:
+                w, h = img.size
                 img.verify()
         except Exception:
             return {
                 "valid": False,
                 "error": f"Corrupt or invalid image payload for '{filename}'.",
             }
-        return {"valid": True, "size_bytes": len(content), "ext": ext}
+        return {"valid": True, "size_bytes": len(content), "ext": ext, "width": int(w), "height": int(h)}
 
     @classmethod
     def compile_package_manifest(

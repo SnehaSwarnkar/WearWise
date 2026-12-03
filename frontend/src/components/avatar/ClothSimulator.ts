@@ -1,391 +1,348 @@
 /**
- * WearWise XPBD Cloth Simulator & Mannequin Kinematics
- *
- * Implements physically responsive 3D garment deformation driven by avatar motion:
- * 1. Kinematic shoulder rotation: raises arms from 0 deg (rest) to 90 deg (T-pose).
- * 2. Extended Position-Based Dynamics (XPBD) cloth constraint solver:
- *    - Distance constraints along triangle mesh edges
- *    - Underarm tensile strain & stretch resistance governed by fabric GSM/compliance
- *    - Torso & upper-arm collision projection preventing clipping
- *    - Shoulder bunching and natural fold generation
+ * WearWise Garment & Kinematics Simulation Facade
+ * ==============================================
+ * Wraps the multi-panel WeldedClothSolver + AnatomicalCollider + Anny 104-bone
+ * articulation pipeline so Seller Studio (AvatarViewer) and Try-On share real
+ * multi-joint skeletal articulation and 7-panel XPBD cloth physics instead of
+ * manipulating single-bone local Euler angles or single-mesh heuristic sleeves.
  */
 
 import * as THREE from 'three';
+import {
+  WeldedClothSolver,
+  StrainRegionSummary,
+} from '../../experimental_phase10/WeldedClothSolver';
 
-export interface FabricProperties {
+export interface FabricProfile {
   name: string;
-  gsm: number;
-  stretchPercent: number; // e.g. 25% for knit, 4% for rigid poplin
-  compliance: number;     // XPBD compliance alpha
-  shearStiffness: number;
-  bendingStiffness: number;
+  compliance: number;
+  damping: number;
+  bendingResistance: number;
+  solverProfileId: string;
 }
 
-export const FABRIC_PROFILES: Record<string, FabricProperties> = {
+export const FABRIC_PROFILES: Record<string, FabricProfile> = {
   knit: {
-    name: '100% Combed Cotton Waffle Knit (240 GSM)',
-    gsm: 240,
-    stretchPercent: 28.0,
-    compliance: 0.00025,
-    shearStiffness: 22.0,
-    bendingStiffness: 18.5,
+    name: '240gsm Cotton-Spandex Waffle Knit',
+    compliance: 0.004,
+    damping: 0.94,
+    bendingResistance: 0.65,
+    solverProfileId: 'waffle_knit_240',
   },
   rigid: {
-    name: 'Structured Poplin / Non-Stretch Shirting (140 GSM)',
-    gsm: 140,
-    stretchPercent: 4.0,
-    compliance: 0.00003,
-    shearStiffness: 65.0,
-    bendingStiffness: 45.0,
+    name: '140gsm Rigid Poplin Woven',
+    compliance: 0.0005,
+    damping: 0.97,
+    bendingResistance: 0.95,
+    solverProfileId: 'rigid_poplin_140',
+  },
+  cotton_poplin: {
+    name: '140gsm Rigid Poplin Woven',
+    compliance: 0.0005,
+    damping: 0.97,
+    bendingResistance: 0.95,
+    solverProfileId: 'rigid_poplin_140',
   },
 };
 
-interface Edge {
-  i: number;
-  j: number;
-  restLength: number;
+export interface SimulatorCapabilities {
+  hasRiggedAvatar: boolean;
+  boneCount: number;
+  boundMeshes: number;
+  solverMode: 'welded-xpbd-rigged' | 'unrigged-static';
+  statusNote: string;
+  strainSummary: StrainRegionSummary | null;
+}
+
+/**
+ * Aligns all garment sub-meshes in local/world space onto the rigged avatar's
+ * upper torso & neck center so XPBD particles and AnatomicalCollider share one
+ * exact coordinate frame with zero root offset mismatch.
+ */
+function alignGarmentToAvatarFrame(avatarRoot: THREE.Object3D, garmentRoot: THREE.Object3D): void {
+  avatarRoot.updateMatrixWorld(true);
+  garmentRoot.updateMatrixWorld(true);
+
+  let neckBone: THREE.Object3D | null = null;
+  let chestBone: THREE.Object3D | null = null;
+  let spine03Bone: THREE.Object3D | null = null;
+  let upperArmL: THREE.Object3D | null = null;
+  let upperArmR: THREE.Object3D | null = null;
+
+  avatarRoot.traverse((o) => {
+    if (o.name === 'neck01') neckBone = o;
+    if (o.name === 'spine01') chestBone = o;
+    if (o.name === 'spine03') spine03Bone = o;
+    if (o.name === 'upperarm01.L' || o.name === 'upperarm01L') upperArmL = o;
+    if (o.name === 'upperarm01.R' || o.name === 'upperarm01R') upperArmR = o;
+  });
+
+  if (!neckBone && !chestBone) return;
+
+  const avAnchor = new THREE.Vector3();
+  const avChest = new THREE.Vector3();
+  const avWaist = new THREE.Vector3();
+  if (neckBone) (neckBone as THREE.Object3D).getWorldPosition(avAnchor);
+  if (chestBone) (chestBone as THREE.Object3D).getWorldPosition(avChest);
+  if (spine03Bone) (spine03Bone as THREE.Object3D).getWorldPosition(avWaist);
+
+  let torsoBandHalfW = 0.16;
+  if (upperArmL && upperArmR) {
+    const pL = new THREE.Vector3();
+    const pR = new THREE.Vector3();
+    (upperArmL as THREE.Object3D).getWorldPosition(pL);
+    (upperArmR as THREE.Object3D).getWorldPosition(pR);
+    torsoBandHalfW = Math.max(0.13, Math.min(0.20, pL.distanceTo(pR) * 0.42));
+  }
+
+  const targetAnchorXBase = neckBone ? avAnchor.x : avChest.x;
+  const targetAnchorY = neckBone ? avAnchor.y - 0.015 : avChest.y + 0.14;
+  const bandMinY = spine03Bone ? avWaist.y : neckBone ? avAnchor.y - 0.34 : avChest.y - 0.18;
+  const bandMaxY = neckBone ? avAnchor.y - 0.04 : avChest.y + 0.08;
+
+  let avTorsoMinX = Infinity;
+  let avTorsoMaxX = -Infinity;
+  let avTorsoMinZ = Infinity;
+  let avTorsoMaxZ = -Infinity;
+  const vTmp = new THREE.Vector3();
+
+  avatarRoot.traverse((o) => {
+    const m = o as THREE.Mesh;
+    if (!m.isMesh || !m.geometry?.attributes?.position) return;
+    const posAttr = m.geometry.attributes.position;
+    for (let i = 0; i < posAttr.count; i++) {
+      vTmp.fromBufferAttribute(posAttr, i).applyMatrix4(m.matrixWorld);
+      if (vTmp.y >= bandMinY && vTmp.y <= bandMaxY && Math.abs(vTmp.x - targetAnchorXBase) <= torsoBandHalfW) {
+        if (vTmp.x < avTorsoMinX) avTorsoMinX = vTmp.x;
+        if (vTmp.x > avTorsoMaxX) avTorsoMaxX = vTmp.x;
+        if (vTmp.z < avTorsoMinZ) avTorsoMinZ = vTmp.z;
+        if (vTmp.z > avTorsoMaxZ) avTorsoMaxZ = vTmp.z;
+      }
+    }
+  });
+
+  const targetAnchorX =
+    Number.isFinite(avTorsoMinX) && Number.isFinite(avTorsoMaxX)
+      ? 0.5 * (avTorsoMinX + avTorsoMaxX)
+      : targetAnchorXBase;
+  const targetAnchorZ =
+    Number.isFinite(avTorsoMinZ) && Number.isFinite(avTorsoMaxZ)
+      ? 0.5 * (avTorsoMinZ + avTorsoMaxZ)
+      : (chestBone ? avChest.z : avAnchor.z) + 0.03;
+
+  // Bake garment world transform into local vertex geometry so WeldedClothSolver
+  // operates in exact world coordinates matching AnatomicalCollider.
+  const worldMat = garmentRoot.matrixWorld.clone();
+  const isIdentityRoot =
+    garmentRoot.position.lengthSq() < 1e-8 &&
+    garmentRoot.scale.distanceTo(new THREE.Vector3(1, 1, 1)) < 1e-6;
+  if (!isIdentityRoot) {
+    garmentRoot.traverse((o) => {
+      const m = o as THREE.Mesh;
+      if (m.isMesh && m.geometry?.attributes?.position) {
+        m.geometry.applyMatrix4(worldMat);
+        m.geometry.computeBoundingBox();
+      }
+    });
+    garmentRoot.position.set(0, 0, 0);
+    garmentRoot.rotation.set(0, 0, 0);
+    garmentRoot.scale.set(1, 1, 1);
+    garmentRoot.updateMatrixWorld(true);
+  }
+
+  const collarBox = new THREE.Box3();
+  const fullGarmentBox = new THREE.Box3();
+  let hasCollar = false;
+  garmentRoot.traverse((o) => {
+    const m = o as THREE.Mesh;
+    if (m.isMesh && m.geometry?.attributes?.position) {
+      m.geometry.computeBoundingBox();
+      if (m.geometry.boundingBox) {
+        fullGarmentBox.union(m.geometry.boundingBox);
+        if (m.name.includes('COLLAR')) {
+          collarBox.union(m.geometry.boundingBox);
+          hasCollar = true;
+        }
+      }
+    }
+  });
+
+  const gRef = new THREE.Vector3();
+  if (hasCollar) {
+    collarBox.getCenter(gRef);
+  } else {
+    fullGarmentBox.getCenter(gRef);
+    gRef.y = fullGarmentBox.max.y - 0.04;
+  }
+
+  const gBandMaxY = gRef.y - 0.05;
+  const gBandMinY = gRef.y - 0.25;
+  let gMinX = Infinity;
+  let gMaxX = -Infinity;
+  let gMinZ = Infinity;
+  let gMaxZ = -Infinity;
+
+  garmentRoot.traverse((o) => {
+    const m = o as THREE.Mesh;
+    if (!m.isMesh || !m.geometry?.attributes?.position) return;
+    if (m.name.includes('SLEEVE') || m.name.includes('POCKET') || m.name.includes('COLLAR')) return;
+    const posAttr = m.geometry.attributes.position;
+    for (let i = 0; i < posAttr.count; i++) {
+      const px = posAttr.getX(i);
+      const py = posAttr.getY(i);
+      const pz = posAttr.getZ(i);
+      if (py >= gBandMinY && py <= gBandMaxY && Math.abs(px - gRef.x) <= 0.18) {
+        if (px < gMinX) gMinX = px;
+        if (px > gMaxX) gMaxX = px;
+        if (pz < gMinZ) gMinZ = pz;
+        if (pz > gMaxZ) gMaxZ = pz;
+      }
+    }
+  });
+
+  const gTorsoX = Number.isFinite(gMinX) && Number.isFinite(gMaxX) ? 0.5 * (gMinX + gMaxX) : gRef.x;
+  const gTorsoZ = Number.isFinite(gMinZ) && Number.isFinite(gMaxZ) ? 0.5 * (gMinZ + gMaxZ) : gRef.z;
+
+  const dx = targetAnchorX - gTorsoX;
+  const dy = targetAnchorY - gRef.y;
+  const dz = targetAnchorZ - gTorsoZ;
+
+  garmentRoot.traverse((o) => {
+    const m = o as THREE.Mesh;
+    if (m.isMesh && m.geometry?.attributes?.position) {
+      m.geometry.translate(dx, dy, dz);
+      m.geometry.computeBoundingBox();
+    }
+  });
 }
 
 export class ClothSimulator {
-  private avatarMesh: THREE.Mesh | null = null;
-  private avatarOriginalPositions: Float32Array | null = null;
-  private armBoneL: THREE.Object3D | null = null;
-  private armBoneR: THREE.Object3D | null = null;
+  private solver: WeldedClothSolver | null = null;
+  private avatarRoot: THREE.Object3D | null = null;
+  private garmentRoot: THREE.Object3D | null = null;
+  private hasRiggedAvatar = false;
+  private boneCount = 0;
+  private boundMeshes = 0;
+  private armElevationDeg = 0;
+  private fabricKey = 'knit';
+  private isAlignedToAvatar = false;
 
-  private garmentMesh: THREE.Mesh | null = null;
-  private garmentOriginalPositions: Float32Array | null = null;
-  private garmentEdges: Edge[] = [];
-  private garmentWeights: Float32Array | null = null; // 0 = fixed/kinematic, 1 = simulated
+  public bindAvatar(avatarGroup: THREE.Object3D): { hasSkinnedMesh: boolean; boneCount: number } {
+    this.avatarRoot = avatarGroup;
+    this.isAlignedToAvatar = false;
 
-  // Left & Right shoulder pivots on upright NAVER Anny baseline
-  private shoulderLeft = new THREE.Vector3(-0.19, 1.26, -0.08);
-  private shoulderRight = new THREE.Vector3(0.19, 1.26, -0.08);
+    const nextSolver = new WeldedClothSolver();
+    const bindInfo = nextSolver.bindAvatar(avatarGroup);
+    this.hasRiggedAvatar = bindInfo.hasSkinnedMesh && bindInfo.boneCount > 0;
+    this.boneCount = bindInfo.boneCount;
 
-  private currentArmAngleDeg = 0;
-  private activeFabric: FabricProperties = FABRIC_PROFILES.knit;
-
-  constructor() {}
-
-  /**
-   * Registers avatar mannequin mesh and saves rest positions
-   */
-  public bindAvatar(avatarGroup: THREE.Group) {
-    this.armBoneL = avatarGroup.getObjectByName('upperarm01.L') || avatarGroup.getObjectByName('upperarm_l') || null;
-    this.armBoneR = avatarGroup.getObjectByName('upperarm01.R') || avatarGroup.getObjectByName('upperarm_r') || null;
-
-    avatarGroup.traverse((child) => {
-      if ((child as THREE.Mesh).isMesh && !this.avatarMesh) {
-        this.avatarMesh = child as THREE.Mesh;
-        const posAttr = this.avatarMesh.geometry.attributes.position;
-        if (posAttr) {
-          this.avatarOriginalPositions = new Float32Array(posAttr.array);
+    if (this.hasRiggedAvatar) {
+      this.solver = nextSolver;
+      this.solver.setFabric(FABRIC_PROFILES[this.fabricKey]?.solverProfileId || 'waffle_knit_240');
+      this.rebindGarmentIfReady();
+      if (this.armElevationDeg > 0) {
+        this.applyCoupledArmPose(this.armElevationDeg);
+        if (this.boundMeshes === 0) {
+          this.solver.snapToTargetPose();
         }
       }
+    } else {
+      this.solver = null;
+      this.boundMeshes = 0;
+    }
+
+    return { hasSkinnedMesh: this.hasRiggedAvatar, boneCount: this.boneCount };
+  }
+
+  public bindGarment(garmentGroup: THREE.Object3D): void {
+    this.garmentRoot = garmentGroup;
+    this.isAlignedToAvatar = false;
+    this.rebindGarmentIfReady();
+  }
+
+  private rebindGarmentIfReady(): void {
+    if (!this.hasRiggedAvatar || !this.solver || !this.avatarRoot || !this.garmentRoot) {
+      this.boundMeshes = 0;
+      return;
+    }
+
+    let meshCount = 0;
+    this.garmentRoot.traverse((child) => {
+      if ((child as THREE.Mesh).isMesh) meshCount += 1;
+    });
+    this.boundMeshes = meshCount;
+
+    if (!this.isAlignedToAvatar) {
+      alignGarmentToAvatarFrame(this.avatarRoot, this.garmentRoot);
+      this.isAlignedToAvatar = true;
+    }
+
+    this.solver.bindGarment(this.garmentRoot);
+    this.solver.setFabric(FABRIC_PROFILES[this.fabricKey]?.solverProfileId || 'waffle_knit_240');
+    this.applyCoupledArmPose(this.armElevationDeg);
+    this.solver.snapToTargetPose();
+    for (let i = 0; i < 6; i++) {
+      this.solver.step(1 / 60);
+    }
+  }
+
+  private applyCoupledArmPose(deg: number): void {
+    if (!this.solver) return;
+    const clamped = Math.max(0, Math.min(90, deg));
+    this.solver.setTargetPose({
+      shoulderElevL: clamped,
+      shoulderElevR: clamped,
+      clavicleLift: Math.round(clamped * 0.16),
+      elbowFlexL: Math.round(clamped * 0.12),
+      elbowFlexR: Math.round(clamped * 0.12),
     });
   }
 
-  /**
-   * Registers garment mesh, builds edge topology, and computes rest lengths
-   */
-  public bindGarment(garmentGroup: THREE.Group) {
-    this.garmentMesh = null;
-    this.garmentEdges = [];
-    this.garmentOriginalPositions = null;
-    this.garmentWeights = null;
-
-    garmentGroup.traverse((child) => {
-      if ((child as THREE.Mesh).isMesh && !this.garmentMesh) {
-        const mesh = child as THREE.Mesh;
-        this.garmentMesh = mesh;
-        const geom = mesh.geometry;
-        const posAttr = geom.attributes.position;
-        if (!posAttr) return;
-
-        const count = posAttr.count;
-        this.garmentOriginalPositions = new Float32Array(posAttr.array);
-        this.garmentWeights = new Float32Array(count);
-
-        // Build edge list from index or position
-        const edgeMap = new Map<string, Edge>();
-        const getEdgeKey = (a: number, b: number) => (a < b ? `${a}_${b}` : `${b}_${a}`);
-
-        const getDist = (a: number, b: number) => {
-          const ax = posAttr.getX(a);
-          const ay = posAttr.getY(a);
-          const az = posAttr.getZ(a);
-          const bx = posAttr.getX(b);
-          const by = posAttr.getY(b);
-          const bz = posAttr.getZ(b);
-          return Math.sqrt((ax - bx) ** 2 + (ay - by) ** 2 + (az - bz) ** 2);
-        };
-
-        if (geom.index) {
-          const idx = geom.index.array;
-          for (let f = 0; f < idx.length; f += 3) {
-            const v0 = idx[f];
-            const v1 = idx[f + 1];
-            const v2 = idx[f + 2];
-
-            const addEdge = (a: number, b: number) => {
-              const k = getEdgeKey(a, b);
-              if (!edgeMap.has(k)) {
-                edgeMap.set(k, { i: a, j: b, restLength: getDist(a, b) });
-              }
-            };
-            addEdge(v0, v1);
-            addEdge(v1, v2);
-            addEdge(v2, v0);
-          }
-        }
-
-        this.garmentEdges = Array.from(edgeMap.values());
-
-        // Assign vertex simulation weights
-        for (let i = 0; i < count; i++) {
-          const x = posAttr.getX(i);
-          const y = posAttr.getY(i);
-
-          // Fixed anchors: collar ring and centerline spine
-          const distToNeck = Math.sqrt(x * x + (y - 1.38) ** 2);
-          if (distToNeck < 0.09) {
-            this.garmentWeights[i] = 0.0; // Rigidly anchored collar
-          } else if (Math.abs(x) > 0.22) {
-            // Sleeve region: kinematically driven by arm with soft relaxation
-            this.garmentWeights[i] = 0.65;
-          } else if (Math.abs(x) > 0.14 && y > 1.15 && y < 1.35) {
-            // Underarm gusset / armpit: fully dynamic cloth subject to tension
-            this.garmentWeights[i] = 1.0;
-          } else {
-            // Torso body: flexible with moderate compliance
-            this.garmentWeights[i] = 0.85;
-          }
-        }
-      }
-    });
-
-    // Re-apply current arm elevation to newly bound garment
-    if (this.currentArmAngleDeg !== 0) {
-      this.setArmElevation(this.currentArmAngleDeg);
+  public setArmElevation(angleDegrees: number): void {
+    this.armElevationDeg = Math.max(0, Math.min(90, angleDegrees || 0));
+    if (!this.hasRiggedAvatar || !this.solver) return;
+    this.applyCoupledArmPose(this.armElevationDeg);
+    if (this.boundMeshes === 0) {
+      this.solver.snapToTargetPose();
     }
   }
 
-  /**
-   * Sets active fabric profile (e.g. 'knit' or 'rigid')
-   */
-  public setFabricProfile(profileKey: string) {
-    if (FABRIC_PROFILES[profileKey]) {
-      this.activeFabric = FABRIC_PROFILES[profileKey];
-      // Re-solve with new compliance
-      this.setArmElevation(this.currentArmAngleDeg);
+  public setFabricProfile(profileName: string): void {
+    const key = FABRIC_PROFILES[profileName] ? profileName : 'knit';
+    this.fabricKey = key;
+    if (this.solver) {
+      this.solver.setFabric(FABRIC_PROFILES[key].solverProfileId);
     }
   }
 
-  /**
-   * Applies arm elevation angle (0 to 90 degrees) to avatar mannequin
-   * and solves XPBD cloth deformation for the garment.
-   */
-  public setArmElevation(angleDeg: number) {
-    this.currentArmAngleDeg = Math.max(0, Math.min(90, angleDeg));
-    const rad = (this.currentArmAngleDeg * Math.PI) / 180.0;
-
-    // 1. Deform Avatar Mannequin Arms
-    if (this.armBoneL || this.armBoneR) {
-      if (this.armBoneL) {
-        this.armBoneL.rotation.z = -rad;
-        this.armBoneL.updateMatrixWorld(true);
-      }
-      if (this.armBoneR) {
-        this.armBoneR.rotation.z = rad;
-        this.armBoneR.updateMatrixWorld(true);
-      }
-    } else if (this.avatarMesh && this.avatarOriginalPositions) {
-      const pos = this.avatarMesh.geometry.attributes.position;
-      const count = pos.count;
-      const orig = this.avatarOriginalPositions;
-
-      const cosA = Math.cos(rad);
-      const sinA = Math.sin(rad);
-
-      for (let i = 0; i < count; i++) {
-        const ox = orig[i * 3];
-        const oy = orig[i * 3 + 1];
-        const oz = orig[i * 3 + 2];
-
-        // Left arm (wearer's left = negative X)
-        if (ox < -0.16 && oy < 1.34 && oy > 1.02) {
-          const skinWeight = Math.min(1.0, Math.max(0.0, (1.28 - oy) / 0.12));
-          const dx = ox - this.shoulderLeft.x;
-          const dy = oy - this.shoulderLeft.y;
-
-          // Rotate around Z axis (raising arm outward and upward)
-          const rotX = dx * cosA + dy * sinA;
-          const rotY = -dx * sinA + dy * cosA;
-
-          pos.setXYZ(
-            i,
-            ox + skinWeight * (this.shoulderLeft.x + rotX - ox),
-            oy + skinWeight * (this.shoulderLeft.y + rotY - oy),
-            oz
-          );
-        } else if (ox > 0.16 && oy < 1.34 && oy > 1.02) {
-          // Right arm (wearer's right = positive X)
-          const skinWeight = Math.min(1.0, Math.max(0.0, (1.28 - oy) / 0.12));
-          const dx = ox - this.shoulderRight.x;
-          const dy = oy - this.shoulderRight.y;
-
-          const rotX = dx * cosA - dy * sinA;
-          const rotY = dx * sinA + dy * cosA;
-
-          pos.setXYZ(
-            i,
-            ox + skinWeight * (this.shoulderRight.x + rotX - ox),
-            oy + skinWeight * (this.shoulderRight.y + rotY - oy),
-            oz
-          );
-        } else {
-          pos.setXYZ(i, ox, oy, oz);
-        }
-      }
-      pos.needsUpdate = true;
-      this.avatarMesh.geometry.computeVertexNormals();
-    }
-
-    // 2. Solve Garment XPBD Cloth Deformation
-    if (this.garmentMesh && this.garmentOriginalPositions && this.garmentWeights) {
-      const pos = this.garmentMesh.geometry.attributes.position;
-      const count = pos.count;
-      const orig = this.garmentOriginalPositions;
-      const weights = this.garmentWeights;
-
-      const cosA = Math.cos(rad);
-      const sinA = Math.sin(rad);
-
-      // Temporary working arrays
-      const curX = new Float32Array(count);
-      const curY = new Float32Array(count);
-      const curZ = new Float32Array(count);
-
-      // 2.1 Kinematic initial seeding: lift sleeves with arms
-      for (let i = 0; i < count; i++) {
-        const ox = orig[i * 3];
-        const oy = orig[i * 3 + 1];
-        const oz = orig[i * 3 + 2];
-
-        if (ox < -0.18) {
-          // Left sleeve
-          const t = Math.min(1.0, Math.max(0.0, (-ox - 0.18) / 0.15));
-          const dx = ox - this.shoulderLeft.x;
-          const dy = oy - this.shoulderLeft.y;
-          const rx = dx * cosA + dy * sinA;
-          const ry = -dx * sinA + dy * cosA;
-
-          curX[i] = ox + t * (this.shoulderLeft.x + rx - ox);
-          curY[i] = oy + t * (this.shoulderLeft.y + ry - oy);
-          curZ[i] = oz;
-        } else if (ox > 0.18) {
-          // Right sleeve
-          const t = Math.min(1.0, Math.max(0.0, (ox - 0.18) / 0.15));
-          const dx = ox - this.shoulderRight.x;
-          const dy = oy - this.shoulderRight.y;
-          const rx = dx * cosA - dy * sinA;
-          const ry = dx * sinA + dy * cosA;
-
-          curX[i] = ox + t * (this.shoulderRight.x + rx - ox);
-          curY[i] = oy + t * (this.shoulderRight.y + ry - oy);
-          curZ[i] = oz;
-        } else {
-          // Torso: slight upward hem lift due to tensile fabric coupling
-          const hemTensionLift = (1.0 - this.activeFabric.stretchPercent / 100.0) * 0.035 * (rad / (Math.PI / 2));
-          curX[i] = ox;
-          curY[i] = oy + hemTensionLift * Math.max(0, (1.30 - oy));
-          curZ[i] = oz;
-        }
-      }
-
-      // 2.2 XPBD Constraint Projection Iterations
-      const iterations = 6;
-      const alpha = this.activeFabric.compliance;
-
-      for (let iter = 0; iter < iterations; iter++) {
-        // Edge distance constraints
-        for (let e = 0; e < this.garmentEdges.length; e++) {
-          const edge = this.garmentEdges[e];
-          const i1 = edge.i;
-          const i2 = edge.j;
-          const w1 = weights[i1];
-          const w2 = weights[i2];
-          const wSum = w1 + w2;
-          if (wSum <= 0.0001) continue;
-
-          const dx = curX[i1] - curX[i2];
-          const dy = curY[i1] - curY[i2];
-          const dz = curZ[i1] - curZ[i2];
-          const len = Math.sqrt(dx * dx + dy * dy + dz * dz);
-          if (len < 0.0001) continue;
-
-          const C = len - edge.restLength;
-          // XPBD lagrange multiplier delta
-          const deltaLagrange = -C / (wSum + alpha);
-
-          const corrX = (dx / len) * deltaLagrange;
-          const corrY = (dy / len) * deltaLagrange;
-          const corrZ = (dz / len) * deltaLagrange;
-
-          if (w1 > 0) {
-            curX[i1] += w1 * corrX;
-            curY[i1] += w1 * corrY;
-            curZ[i1] += w1 * corrZ;
-          }
-          if (w2 > 0) {
-            curX[i2] -= w2 * corrX;
-            curY[i2] -= w2 * corrY;
-            curZ[i2] -= w2 * corrZ;
-          }
-        }
-
-        // Collision projection against torso elliptical boundary
-        for (let i = 0; i < count; i++) {
-          if (curY[i] < 1.30 && Math.abs(curX[i]) < 0.22) {
-            const dx = curX[i];
-            const dz = curZ[i] - (-0.08);
-            // Torso cross section: Rx=0.19m, Rz=0.085m
-            const ellipDist = (dx / 0.19) ** 2 + (dz / 0.085) ** 2;
-            if (ellipDist < 1.0 && ellipDist > 0.001) {
-              const scale = 1.0 / Math.sqrt(ellipDist);
-              curX[i] = dx * scale;
-              curZ[i] = -0.08 + dz * scale;
-            }
-          }
-        }
-      }
-
-      // 2.3 Natural wrinkles on top of shoulder when arm is raised
-      if (rad > 0.1) {
-        const foldIntensity = (rad / (Math.PI / 2)) * 0.008;
-        for (let i = 0; i < count; i++) {
-          const x = curX[i];
-          const y = curY[i];
-          if (y > 1.30 && (x < -0.19 || x > 0.19)) {
-            // Transverse fabric ripples
-            curY[i] += Math.sin(x * 60.0) * foldIntensity;
-          }
-        }
-      }
-
-      // Write back to buffer attribute
-      for (let i = 0; i < count; i++) {
-        pos.setXYZ(i, curX[i], curY[i], curZ[i]);
-      }
-      pos.needsUpdate = true;
-      this.garmentMesh.geometry.computeVertexNormals();
-    }
+  public step(dtSec = 1 / 60): void {
+    if (!this.hasRiggedAvatar || !this.solver || this.boundMeshes === 0) return;
+    this.solver.step(Math.min(0.033, Math.max(1 / 120, dtSec)));
   }
 
-  public getArmElevation(): number {
-    return this.currentArmAngleDeg;
+  public isRiggedPhysicsActive(): boolean {
+    return this.hasRiggedAvatar && Boolean(this.solver) && this.boundMeshes > 0;
   }
 
-  public getActiveFabric(): FabricProperties {
-    return this.activeFabric;
+  public getCapabilities(): SimulatorCapabilities {
+    if (!this.hasRiggedAvatar || !this.solver) {
+      return {
+        hasRiggedAvatar: false,
+        boneCount: this.boneCount,
+        boundMeshes: 0,
+        solverMode: 'unrigged-static',
+        statusNote: 'Static unrigged avatar mesh: skeletal articulation and sleeve cloth simulation unavailable.',
+        strainSummary: null,
+      };
+    }
+    const metrics = this.solver.getMetrics();
+    return {
+      hasRiggedAvatar: true,
+      boneCount: this.boneCount,
+      boundMeshes: this.boundMeshes,
+      solverMode: 'welded-xpbd-rigged',
+      statusNote: `Rigged Anny (${this.boneCount} bones) + ${this.boundMeshes}-panel welded XPBD cloth simulation active.`,
+      strainSummary: metrics.strainSummary || null,
+    };
   }
 }

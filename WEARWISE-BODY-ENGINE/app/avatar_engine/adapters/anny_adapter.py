@@ -473,13 +473,15 @@ class AnnyAdapter:
                 apply_local("breast-volume-vert-up", tc.scale_y * 0.40)
 
         # Waist / Abdomen (scale_y: belly fullness, scale_x: waist taper/width)
+        # Note: keep waist adjustment local without torso-vshape-incr so Waist Taper does not flare shoulders/chest.
         if "waist_abdomen" in reg_scales:
             wa = reg_scales["waist_abdomen"]
-            apply_local("stomach-navel-out", wa.scale_y * 0.75)
             if wa.scale_y >= 0.0:
+                apply_local("stomach-navel-out", wa.scale_y * 0.75)
                 apply_local("stomach-pregnant-incr", wa.scale_y * 0.45)
+            else:
+                apply_local("stomach-tone-incr", -wa.scale_y * 0.75)
             apply_local("measure-waist-circ-incr", wa.scale_x * 0.90)
-            apply_local("torso-vshape-incr", -wa.scale_x * 0.45)
 
         # Arms (scale_x: lateral girth)
         if "arms" in reg_scales:

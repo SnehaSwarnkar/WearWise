@@ -12,10 +12,12 @@ from fastapi.openapi.utils import get_openapi
 from app.config import CORS_ALLOWED_ORIGINS, IS_PRODUCTION
 from app.api.v1 import v1_router
 from app.services.errors import ServiceError
+from app.domain.exceptions.base import DomainError
 from app.api.errors import (
     service_error_handler,
     validation_error_handler,
     http_exception_handler,
+    domain_error_handler,
 )
 from app.db.session import init_db
 from app.db import mongo
@@ -52,6 +54,7 @@ def create_app() -> FastAPI:
 
     # 2. Register Canonical Error Envelope Handlers
     app.add_exception_handler(ServiceError, service_error_handler)
+    app.add_exception_handler(DomainError, domain_error_handler)
     app.add_exception_handler(RequestValidationError, validation_error_handler)
     app.add_exception_handler(HTTPException, http_exception_handler)
 

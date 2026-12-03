@@ -10,7 +10,6 @@ import {
   deleteGarmentImage,
   uploadCADPattern,
   saveGuidedPattern,
-  requestAIRepairPattern,
   saveMeasurements,
   fetchFabricPresets,
   saveFabricProps,
@@ -46,6 +45,33 @@ import {
   ShieldCheck,
 } from 'lucide-react';
 
+const PRISTINE_SEED_GARMENT_ID = 'ww-seed-tsh-ww-crew-001';
+const PRISTINE_SEED_SKU = 'TSH-WW-CREW-001';
+const PRISTINE_SEED_IMAGE_IDS = new Set(['seed-front', 'seed-side', 'seed-closeup']);
+
+function isPersistedPristineSeed(g) {
+  if (!g) return false;
+  if (g.id !== PRISTINE_SEED_GARMENT_ID || (g.sku || '').trim() !== PRISTINE_SEED_SKU) return false;
+  if (g.size_variants || g.downstream_stale || g.draft_dirty) return false;
+  if (Number(g.revision || 0) !== 1 || g.status !== 'published') return false;
+  if ((g.name || '') !== 'WearWise Signature Boxy Crew Tee') return false;
+  if ((g.color_variant || '') !== 'Coral Pink / White Trim') return false;
+  if ((g.category || '') !== 'T-Shirt' || (g.subcategory || '') !== 'Oversized Drop-Shoulder Tee') return false;
+  if (Number(g.price) !== 2999) return false;
+  if ((g.try_on_mode || 'IMAGE_AND_THREE_D') !== 'IMAGE_AND_THREE_D') return false;
+  if (JSON.stringify(g.available_sizes || []) !== JSON.stringify(['S', 'M', 'L'])) return false;
+  const pat = g.pattern || {};
+  if (pat.pattern_mode !== 'parametric' || pat.construction_type !== 'boxy_drop_shoulder' || pat.cad_path) return false;
+  const fab = g.fabric_properties || {};
+  if ((fab.preset_id || fab.id || 'cotton_waffle_knit_240gsm') !== 'cotton_waffle_knit_240gsm') return false;
+  if (Number(fab.gsm ?? 240) !== 240) return false;
+  const measM = g.measurements?.M || {};
+  if (Number(measM.half_chest_width_cm ?? 54) !== 54 || Number(measM.back_length_cm ?? 67) !== 67) return false;
+  const meta = Array.isArray(g.images_meta) ? g.images_meta : [];
+  if (meta.length !== PRISTINE_SEED_IMAGE_IDS.size) return false;
+  return meta.every((im) => PRISTINE_SEED_IMAGE_IDS.has(im?.id) && String(im?.url || '').startsWith('/garments/'));
+}
+
 export default function MerchantGarmentStudio({ embedded = false } = {}) {
   const navigate = useNavigate();
 
@@ -61,9 +87,10 @@ export default function MerchantGarmentStudio({ embedded = false } = {}) {
   const [revisionsList, setRevisionsList] = useState([]);
   const [downstreamStale, setDownstreamStale] = useState(false);
   const [staleReason, setStaleReason] = useState(null);
+  const [seedInputsDirty, setSeedInputsDirty] = useState(false);
 
   // Step 1: Product Identity
-  const [identity, setIdentity] = useState({
+  const [identity, _setIdentityState] = useState({
     name: 'WearWise Signature Boxy Crew Tee',
     sku: 'TSH-WW-CREW-001',
     category: 'T-Shirt',
@@ -91,7 +118,7 @@ export default function MerchantGarmentStudio({ embedded = false } = {}) {
 
   // Step 3: Pattern & Construction
   const [patternMethodTab, setPatternMethodTab] = useState('guided'); // 'guided', 'cad', 'ai'
-  const [patternSpec, setPatternSpec] = useState({
+  const [patternSpec, _setPatternSpecState] = useState({
     pattern_mode: 'parametric',
     construction_type: 'boxy_drop_shoulder',
     collar_type: 'ribbed_crewneck',
@@ -116,7 +143,7 @@ export default function MerchantGarmentStudio({ embedded = false } = {}) {
 
   // Step 4: Finished Measurements (S, M, L)
   const [activeSizeTab, setActiveSizeTab] = useState('M');
-  const [measurementsTable, setMeasurementsTable] = useState({
+  const [measurementsTable, _setMeasurementsTableState] = useState({
     S: {
       half_chest_width_cm: 50.0,
       back_length_cm: 64.0,
@@ -160,7 +187,7 @@ export default function MerchantGarmentStudio({ embedded = false } = {}) {
 
   // Step 5: Fabric Properties & Presets
   const [fabricPresetsList, setFabricPresetsList] = useState([]);
-  const [fabricProps, setFabricProps] = useState({
+  const [fabricProps, _setFabricPropsState] = useState({
     name: 'Heavyweight Cotton Waffle Knit (240 GSM)',
     composition: '100% Combed Organic Cotton',
     structure: 'Waffle / Honeycomb Knit',
@@ -186,11 +213,30 @@ export default function MerchantGarmentStudio({ embedded = false } = {}) {
   const [manifestData, setManifestData] = useState(null);
   const [showManifestModal, setShowManifestModal] = useState(false);
 
+  const EMPTY_UPLOAD_SLOTS = {
+    front: null,
+    back: null,
+    left_side: null,
+    right_side: null,
+    close_up: null,
+    collar: null,
+    cuff: null,
+    construction: null,
+  };
+
+  // Wrap editable domain state setters so any live unsaved edit immediately disables seed prototype fallback
+  const setIdentity = (val) => { setSeedInputsDirty(true); _setIdentityState(val); };
+  const setPatternSpec = (val) => { setSeedInputsDirty(true); _setPatternSpecState(val); };
+  const setMeasurementsTable = (val) => { setSeedInputsDirty(true); _setMeasurementsTableState(val); };
+  const setFabricProps = (val) => { setSeedInputsDirty(true); _setFabricPropsState(val); };
+
   const applyGarmentDoc = (g) => {
     if (!g) return;
     setGarmentId(g.id);
     setGarmentData(g);
-    setIdentity({
+    setPrototypeMeta(null);
+    setPrototypeError(null);
+    _setIdentityState({
       name: g.name,
       sku: g.sku,
       category: g.category || 'T-Shirt',
@@ -201,16 +247,17 @@ export default function MerchantGarmentStudio({ embedded = false } = {}) {
       available_sizes: g.available_sizes || ['S', 'M', 'L'],
       try_on_mode: g.try_on_mode || 'IMAGE_AND_THREE_D',
     });
-    if (g.images) setUploadedImages(g.images);
-    if (g.images_meta) setImagesMeta(g.images_meta);
-    if (g.pattern) setPatternSpec(g.pattern);
-    if (g.measurements) setMeasurementsTable(g.measurements);
-    if (g.fabric_properties) setFabricProps(g.fabric_properties);
+    setUploadedImages(g.images ? { ...EMPTY_UPLOAD_SLOTS, ...g.images } : { ...EMPTY_UPLOAD_SLOTS });
+    setImagesMeta(Array.isArray(g.images_meta) ? g.images_meta : []);
+    if (g.pattern) _setPatternSpecState(g.pattern);
+    if (g.measurements) _setMeasurementsTableState(g.measurements);
+    if (g.fabric_properties) _setFabricPropsState(g.fabric_properties);
     if (g.status) setGarmentStatus(g.status);
     setQaReport(g.qa_report || null);
     setManifestData(g.manifest || null);
     setDownstreamStale(Boolean(g.downstream_stale));
     setStaleReason(g.stale_reason || null);
+    setSeedInputsDirty(!isPersistedPristineSeed(g));
   };
 
   const refreshRevisions = (id) => {
@@ -239,29 +286,46 @@ export default function MerchantGarmentStudio({ embedded = false } = {}) {
       .catch((err) => console.warn('Could not load merchant garments:', err));
   }, []);
 
-  // Resolve explicit unpublished prototype candidate assets for TSH-WW-CREW-001 or ungenerated SKUs
+  // Only allow the built-in rev3 prototype candidate on an untouched pristine TSH-WW-CREW-001 seed record.
+  const hasOnlySeedImages =
+    imagesMeta.length === 0
+      ? Object.entries(uploadedImages).every(([vp, val]) => !val || String(val).startsWith('/garments/'))
+      : imagesMeta.length === PRISTINE_SEED_IMAGE_IDS.size &&
+        imagesMeta.every((im) => PRISTINE_SEED_IMAGE_IDS.has(im?.id) && String(im?.url || '').startsWith('/garments/'));
+  const allowPrototypeCandidate =
+    !seedInputsDirty &&
+    garmentId === PRISTINE_SEED_GARMENT_ID &&
+    (identity?.sku || '').trim() === PRISTINE_SEED_SKU &&
+    !garmentData?.size_variants &&
+    !downstreamStale &&
+    hasOnlySeedImages &&
+    (!garmentData || isPersistedPristineSeed(garmentData));
+
+  // Resolve explicit unpublished prototype candidate assets ONLY while pristine seed conditions hold.
   useEffect(() => {
-    const activeSku = identity?.sku || 'TSH-WW-CREW-001';
-    if (activeSku !== 'TSH-WW-CREW-001' && garmentData?.size_variants) {
+    if (!allowPrototypeCandidate) {
       setPrototypeMeta(null);
       setPrototypeError(null);
       return;
     }
     setPrototypeError(null);
-    fetchPrototypePreviewMeta(activeSku, 'rev3')
+    fetchPrototypePreviewMeta(PRISTINE_SEED_SKU, 'rev3')
       .then((meta) => {
         setPrototypeMeta(meta);
         setPrototypeError(null);
       })
       .catch((err) => {
         setPrototypeMeta(null);
-        setPrototypeError(err?.message || `Prototype candidate assets unavailable for ${activeSku}`);
+        setPrototypeError(err?.message || `Prototype candidate assets unavailable for ${PRISTINE_SEED_SKU}`);
       });
-  }, [identity?.sku, garmentData?.size_variants]);
+  }, [allowPrototypeCandidate]);
 
   const handleStartNewDraft = () => {
     setGarmentId('');
     setGarmentData(null);
+    setPrototypeMeta(null);
+    setPrototypeError(null);
+    setSeedInputsDirty(true);
     setRevisionsList([]);
     setQaReport(null);
     setManifestData(null);
@@ -269,27 +333,18 @@ export default function MerchantGarmentStudio({ embedded = false } = {}) {
     setDownstreamStale(false);
     setStaleReason(null);
     setGarmentStatus('draft');
-    setIdentity({
+    _setIdentityState({
       name: '',
       sku: '',
       category: 'T-Shirt',
       subcategory: 'Oversized Drop-Shoulder Tee',
       description: '',
-      color_variant: 'Coral Pink / White Trim',
+      color_variant: '',
       price: 2999,
       available_sizes: ['S', 'M', 'L'],
       try_on_mode: 'IMAGE_AND_THREE_D',
     });
-    setUploadedImages({
-      front: null,
-      back: null,
-      left_side: null,
-      right_side: null,
-      close_up: null,
-      collar: null,
-      cuff: null,
-      construction: null,
-    });
+    setUploadedImages({ ...EMPTY_UPLOAD_SLOTS });
     setImagesMeta([]);
     setActiveStep(1);
     showFeedback('Ready to configure a new unique product SKU.');
@@ -322,14 +377,26 @@ export default function MerchantGarmentStudio({ embedded = false } = {}) {
     }
   };
 
-  // Step 2: Upload Viewpoint with Dual Role
+  // Step 2: Upload Viewpoint with Safe Role Enforcement
+  const TECHNICAL_ONLY_VIEWPOINTS = new Set(['construction']);
+  const DEFAULT_TECH_VIEWPOINTS = new Set(['close_up', 'collar', 'cuff', 'construction']);
+
   const handleFileUpload = async (viewpoint, file) => {
     if (!file) return;
     setLoading(true);
     try {
-      const resp = await uploadViewpointImage(garmentId, viewpoint, file, imageRole);
+      const effectiveRole = TECHNICAL_ONLY_VIEWPOINTS.has(viewpoint)
+        ? 'technical_reference'
+        : DEFAULT_TECH_VIEWPOINTS.has(viewpoint) && imageRole === 'both'
+          ? 'technical_reference'
+          : imageRole;
+      const resp = await uploadViewpointImage(garmentId, viewpoint, file, effectiveRole);
       applyGarmentDoc(resp.garment);
-      showFeedback(`Uploaded ${viewpoint} image (${imageRole}) successfully.`);
+      showFeedback(
+        effectiveRole !== imageRole
+          ? `Uploaded ${viewpoint} image as private technical_reference (excluded from storefront gallery).`
+          : `Uploaded ${viewpoint} image (${effectiveRole}) successfully.`
+      );
     } catch (err) {
       showFeedback(err.message, true);
     } finally {
@@ -343,6 +410,7 @@ export default function MerchantGarmentStudio({ embedded = false } = {}) {
     try {
       const resp = await deleteGarmentImage(garmentId, imageId);
       setImagesMeta(resp.images_meta);
+      setSeedInputsDirty(true);
       showFeedback('Image deleted successfully.');
     } catch (err) {
       showFeedback(err.message, true);
@@ -382,21 +450,6 @@ export default function MerchantGarmentStudio({ embedded = false } = {}) {
       });
       applyGarmentDoc(resp.garment);
       showFeedback('Method B: Guided pattern synthesized with explicit 2D panels and seams.');
-      setActiveStep(4);
-    } catch (err) {
-      showFeedback(err.message, true);
-    } finally {
-      setLoading(false);
-    }
-  };
-
-  // Step 3: AI Reconstruct Pattern
-  const handleAIRepair = async () => {
-    setLoading(true);
-    try {
-      const resp = await requestAIRepairPattern(garmentId, { adapter: 'SwiftTailorAdapter' });
-      applyGarmentDoc(resp.garment);
-      showFeedback('Method C: Provisional AI adapter pattern generated (requires merchant verification).');
       setActiveStep(4);
     } catch (err) {
       showFeedback(err.message, true);
@@ -465,6 +518,7 @@ export default function MerchantGarmentStudio({ embedded = false } = {}) {
         downstream_stale: false,
         mesh_assets: resp.assets,
         size_variants: resp.size_variants,
+        texture_provenance: resp.texture_provenance || resp.qa_report?.texture_provenance || null,
         qa_report: resp.qa_report,
       }));
       refreshRevisions(garmentId);
@@ -551,6 +605,33 @@ export default function MerchantGarmentStudio({ embedded = false } = {}) {
       const resp = await publishGarment(garmentId, 'catalog_admin_demo');
       setGarmentStatus(resp.status);
       setManifestData(resp.manifest);
+      setDownstreamStale(false);
+      setStaleReason(null);
+      setGarmentData((prev) => ({
+        ...(prev || {}),
+        id: garmentId,
+        status: resp.status,
+        revision: resp.revision || prev?.revision,
+        active_revision: resp.revision || prev?.active_revision,
+        published_revision: resp.revision,
+        published_version: resp.published_version,
+        size_variants: resp.size_variants || prev?.size_variants,
+        manifest: resp.manifest,
+      }));
+      setGarmentsList((prev) =>
+        prev.map((g) =>
+          g.id === garmentId
+            ? {
+                ...g,
+                status: resp.status,
+                published_revision: resp.revision,
+                active_revision: resp.revision,
+                published_version: resp.published_version,
+                size_variants: resp.size_variants || g.size_variants,
+              }
+            : g
+        )
+      );
       showFeedback(`✦ Digital Garment published to active shopper catalog (${resp.published_version})!`);
     } catch (err) {
       showFeedback(err.message, true);
@@ -977,7 +1058,9 @@ export default function MerchantGarmentStudio({ embedded = false } = {}) {
                       <>
                         <img src={imgUrl} alt={slot.label} className="slot-preview-img" />
                         <span className="slot-view-title">{slot.label}</span>
-                        <span className="slot-role-badge">✓ Loaded</span>
+                        <span className="slot-role-badge">
+                          ✓ {(imagesMeta.find((m) => m.viewpoint === slot.key)?.role || 'technical_reference').replace('_', ' ')}
+                        </span>
                       </>
                     ) : (
                       <>
@@ -1058,8 +1141,8 @@ export default function MerchantGarmentStudio({ embedded = false } = {}) {
                 className={`pattern-method-tab ${patternMethodTab === 'ai' ? 'active' : ''}`}
                 onClick={() => setPatternMethodTab('ai')}
               >
-                <div className="method-tab-title">METHOD C: AI RECONSTRUCTION</div>
-                <div className="method-tab-sub">Provisional Image-Based Synthesizer</div>
+                <div className="method-tab-title">METHOD C: IMAGE TEXTURE &amp; 3D STATUS</div>
+                <div className="method-tab-sub">Texture Extraction vs. Unconfigured Photo-to-CAD</div>
               </button>
             </div>
 
@@ -1170,22 +1253,32 @@ export default function MerchantGarmentStudio({ embedded = false } = {}) {
               </div>
             )}
 
-            {/* Tab 3: Method C (AI Reconstruction) */}
+            {/* Tab 3: Method C (Honest Photo-to-3D Capability Status) */}
             {patternMethodTab === 'ai' && (
-              <div className="method-content-box">
-                <p style={{ fontSize: '13px', color: '#444', lineHeight: 1.5, marginBottom: '16px' }}>
-                  Provisional AI adapter (SwiftTailor / ReWeaver) analyzes uploaded front, back, and side viewpoint photos
-                  to extract panel contours and seam boundaries. Assets produced will carry the explicit 
-                  <strong style={{ color: '#b45309' }}> AI_RECONSTRUCTED</strong> confidence label.
-                </p>
+              <div className="method-content-box" data-testid="method-c-unconfigured-notice">
+                <div
+                  style={{
+                    padding: '12px 14px',
+                    borderRadius: '8px',
+                    border: '1px solid #f59e0b',
+                    background: '#fffbeb',
+                    color: '#92400e',
+                    fontSize: '13px',
+                    lineHeight: 1.55,
+                    marginBottom: '14px',
+                  }}
+                >
+                  <strong>Image-to-3D Geometry Reconstruction Is Not Configured:</strong> Local image-to-CAD geometry inference is disabled so uploaded photos never produce fabricated AI reconstruction claims.
+                  <br />
+                  WearWise synthesizes parametric 7-panel geometry strictly from <strong>Method B pattern settings + Step 4 measurements</strong> (photos never reconstruct 3D garment shape). Across a strictly <strong>disjoint 7-panel UV layout</strong>, cleanly isolated studio <code>front</code> and <code>back</code> storefront photos map independently onto <code>PANEL-FRONT-TORSO</code> and <code>PANEL-BACK-TORSO</code>, while sleeves, pocket, collar, cuffs, and hem use disclosed fabric/color swatch fallbacks. Side views are never guessed as sleeves, and private <code>technical_reference</code>-only images are excluded from published GLBs.
+                </div>
 
                 <button
                   type="button"
-                  className="btn-primary-merchant"
-                  onClick={handleAIRepair}
-                  disabled={loading}
+                  className="btn-secondary-merchant"
+                  onClick={() => setPatternMethodTab('guided')}
                 >
-                  <Sparkles size={16} /> TRIGGER AI PATTERN RECONSTRUCTION
+                  <Sparkles size={16} /> USE PARAMETRIC PATTERN + PHOTO TEXTURES (METHOD B)
                 </button>
               </div>
             )}
@@ -1640,7 +1733,7 @@ export default function MerchantGarmentStudio({ embedded = false } = {}) {
                     This preview is outdated because product details changed. Create a new 3D preview before approving and publishing.
                   </div>
                 )}
-                {prototypeError && !garmentData?.size_variants?.[previewSize]?.asset_url && (
+                {prototypeError && allowPrototypeCandidate && (
                   <div
                     data-testid="prototype-preview-error"
                     style={{
@@ -1658,25 +1751,36 @@ export default function MerchantGarmentStudio({ embedded = false } = {}) {
                   </div>
                 )}
                 {(() => {
-                  const activeVariant = garmentData?.size_variants?.[previewSize] || prototypeMeta?.size_variants?.[previewSize] || null;
+                  const activeSku = (identity?.sku || '').trim();
+                  const ownVariant = !downstreamStale ? garmentData?.size_variants?.[previewSize] || null : null;
+                  const activeVariant = ownVariant || (allowPrototypeCandidate ? prototypeMeta?.size_variants?.[previewSize] || null : null);
                   const activeUrl = activeVariant?.asset_url || null;
-                  const activeQa = garmentData?.size_variants?.[previewSize] ? (qaReport || garmentData?.qa_report) : (prototypeMeta || qaReport);
+                  const activeQa = ownVariant ? (qaReport || garmentData?.qa_report) : allowPrototypeCandidate ? (prototypeMeta || qaReport) : null;
                   const unavailErr = activeUrl
                     ? null
-                    : prototypeError ||
-                      (!prototypeMeta && !garmentData?.size_variants
-                        ? 'Resolving prototype candidate asset...'
-                        : `Missing candidate GLB for SKU ${identity.sku} Size ${previewSize}`);
+                    : downstreamStale
+                      ? `Preview hidden: previous 3D assets for ${activeSku || 'this garment'} are outdated (${staleReason || 'inputs changed'}). Click CREATE 3D PREVIEW to rebuild.`
+                      : allowPrototypeCandidate
+                        ? prototypeError || (!prototypeMeta ? 'Resolving prototype candidate asset...' : `Missing prototype candidate GLB for ${activeSku} Size ${previewSize}`)
+                        : seedInputsDirty && activeSku === PRISTINE_SEED_SKU && !garmentData?.size_variants
+                          ? `Prototype fallback hidden because ${activeSku} was modified (${imagesMeta.some((im) => !PRISTINE_SEED_IMAGE_IDS.has(im?.id)) ? 'images updated' : 'inputs changed'}). Save edits and click CREATE 3D PREVIEW to build your updated revision.`
+                          : garmentId
+                            ? `No current 3D GLB asset generated for ${activeSku || 'this garment'} Size ${previewSize}. Click CREATE 3D PREVIEW to build this SKU.`
+                            : 'Save garment identity (Step 1) and build a 3D preview to inspect this SKU.';
+                  const activeFabric =
+                    fabricProps?.stretch_factor !== undefined && Number(fabricProps.stretch_factor) <= 1.05
+                      ? 'rigid'
+                      : 'knit';
                   return (
                     <AvatarViewer
-                      assetUrl="/avatars/anny_baseline_male.glb"
+                      assetUrl="/avatars/anny_skinned_male.glb"
                       garmentUrl={activeUrl}
                       garmentQaReport={activeQa}
                       garmentUnavailableError={unavailErr}
                       showGarment={Boolean(activeUrl)}
                       armAngle={armAngle}
                       studioBackground="#720e2c"
-                      fabricProfile="knit"
+                      fabricProfile={activeFabric}
                       height="520px"
                     />
                   );
@@ -1685,11 +1789,14 @@ export default function MerchantGarmentStudio({ embedded = false } = {}) {
                 {/* Motion Control Slider */}
                 <div className="motion-control-card">
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                    <strong style={{ fontSize: '13px' }}>STATIC MANNEQUIN ARM ELEVATION INSPECTION</strong>
+                    <strong style={{ fontSize: '13px' }}>ARTICULATED AVATAR ARM ELEVATION &amp; RELATIVE MESH DEFORMATION</strong>
                     <span style={{ fontFamily: 'Archivo Black', fontSize: '14px', color: 'var(--pink)' }}>
                       {armAngle}° ELEVATION
                     </span>
                   </div>
+                  <p style={{ margin: '4px 0 6px', fontSize: '11px', color: '#555' }}>
+                    Simulates coupled shoulder/clavicle/elbow/forearm motion and relative mesh edge deformation across all garment panels (not measured textile stress).
+                  </p>
 
                   <div className="slider-group">
                     <input
@@ -1734,19 +1841,82 @@ export default function MerchantGarmentStudio({ embedded = false } = {}) {
                   </div>
                   <div style={{ fontSize: '11px', color: '#666', marginTop: '10px' }}>
                     {(() => {
-                      const v = garmentData?.size_variants?.[previewSize] || prototypeMeta?.size_variants?.[previewSize];
-                      const revLbl = garmentData?.active_revision ? `rev${garmentData.active_revision}` : prototypeMeta?.revision;
+                      const ownV = !downstreamStale ? garmentData?.size_variants?.[previewSize] || null : null;
+                      const v = ownV || (allowPrototypeCandidate ? prototypeMeta?.size_variants?.[previewSize] || null : null);
+                      const revLbl = ownV && garmentData?.active_revision ? `rev${garmentData.active_revision}` : allowPrototypeCandidate ? prototypeMeta?.revision : null;
+                      const texProv = garmentData?.texture_provenance || qaReport?.texture_provenance || null;
                       return (
                         <>
                           Active 3D mesh:{' '}
                           <code>
-                            {v?.glb_file ||
-                              (prototypeError ? 'UNAVAILABLE (NO LEGACY FALLBACK)' : `${identity.sku}_${previewSize}.glb`)}
+                            {v?.glb_file || 'UNAVAILABLE (REBUILD REQUIRED)'}
                           </code>
                           {v?.sha256 && (
                             <div style={{ marginTop: '4px', color: '#475569' }}>
                               SHA-256: <code>{v.sha256.slice(0, 16)}...</code> · Revision:{' '}
                               <code>{revLbl}</code>
+                            </div>
+                          )}
+                          {texProv && ownV && (
+                            <div
+                              data-testid="texture-provenance-box"
+                              style={{
+                                marginTop: '8px',
+                                padding: '8px 10px',
+                                borderRadius: '6px',
+                                background: '#f8fafc',
+                                border: '1px solid #cbd5e1',
+                                color: '#334155',
+                                lineHeight: 1.45,
+                              }}
+                            >
+                              <div>
+                                <strong>Appearance Source:</strong> <code>{texProv.atlas_mode}</code>{' '}
+                                {texProv.uv_layout_mode && (
+                                  <span>
+                                    · <strong>UV Layout:</strong> <code>{texProv.uv_layout_mode}</code>
+                                  </span>
+                                )}
+                              </div>
+                              <div>
+                                <strong>Geometry:</strong> <code>{texProv.geometry_source || 'parametric_pattern_and_measurements'}</code> (not reconstructed from photos)
+                              </div>
+                              <div>
+                                <strong>Storefront Sources Used:</strong>{' '}
+                                {texProv.source_images_used?.length
+                                  ? texProv.source_images_used.map((s) => `${s.viewpoint} (${s.role})`).join(', ')
+                                  : `None (${texProv.color_variant_used || 'procedural swatch fallback'})`}
+                              </div>
+                              {texProv.panel_provenance && Object.keys(texProv.panel_provenance).length > 0 && (
+                                <div data-testid="panel-provenance-list" style={{ marginTop: '4px' }}>
+                                  <strong>Per-Panel Map:</strong>
+                                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: '4px 10px', marginTop: '2px', fontSize: '11px' }}>
+                                    {Object.entries(texProv.panel_provenance).map(([panelName, info]) => (
+                                      <span key={panelName}>
+                                        <code>{panelName}</code>: {info?.mapping_mode}
+                                        {info?.source_viewpoint ? ` (${info.source_viewpoint})` : ''}
+                                      </span>
+                                    ))}
+                                  </div>
+                                </div>
+                              )}
+                              {texProv.unused_storefront_views?.length > 0 && (
+                                <div style={{ marginTop: '3px' }}>
+                                  <strong>Unmapped Storefront Views:</strong>{' '}
+                                  {texProv.unused_storefront_views.map((v) => `${v.viewpoint} (${v.reason})`).join(', ')}
+                                </div>
+                              )}
+                              {texProv.excluded_technical_only_images?.length > 0 && (
+                                <div style={{ marginTop: '3px' }}>
+                                  <strong>Excluded Private Technical Views:</strong>{' '}
+                                  {texProv.excluded_technical_only_images.map((s) => s.viewpoint).join(', ')}
+                                </div>
+                              )}
+                              {texProv.texture_disclaimer && (
+                                <div style={{ marginTop: '4px', color: '#64748b' }}>
+                                  {texProv.texture_disclaimer}
+                                </div>
+                              )}
                             </div>
                           )}
                         </>
@@ -1878,8 +2048,29 @@ export default function MerchantGarmentStudio({ embedded = false } = {}) {
               <button type="button" className="btn-secondary-merchant" onClick={() => setActiveStep(5)}>
                 <ArrowLeft size={16} /> BACK
               </button>
-              <button type="button" className="btn-secondary-merchant" onClick={() => navigate('/try-on')}>
-                DONE (GO TO SHOPPER TRY-ON) →
+              <button
+                type="button"
+                data-testid="done-go-tryon-btn"
+                className="btn-secondary-merchant"
+                onClick={() => {
+                  const targetSku = (identity?.sku || '').trim();
+                  if (!targetSku) {
+                    navigate('/try-on');
+                    return;
+                  }
+                  const pubRev =
+                    garmentData?.published_revision ||
+                    (garmentStatus === 'published' ? garmentData?.active_revision || garmentData?.revision : null);
+                  const revQ = pubRev ? `&revision=${encodeURIComponent(String(pubRev))}` : '';
+                  const colorQ = identity?.color_variant ? `&color=${encodeURIComponent(identity.color_variant)}` : '';
+                  navigate(
+                    `/try-on?sku=${encodeURIComponent(targetSku)}&size=${encodeURIComponent(previewSize || 'M')}${colorQ}${revQ}`
+                  );
+                }}
+              >
+                {garmentStatus === 'published'
+                  ? `OPEN ${identity?.sku || 'GARMENT'} IN SHOPPER 3D TRY-ON →`
+                  : 'DONE (OPEN SHOPPER TRY-ON STATUS) →'}
               </button>
             </div>
           </div>

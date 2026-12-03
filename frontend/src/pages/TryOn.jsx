@@ -5,6 +5,7 @@ import { useNavigate, useSearchParams } from "react-router-dom";
 import Header from "./Header";
 import { AvatarViewer } from "../components/avatar/AvatarViewer";
 import { addToCart } from "../api/cart";
+import { getBodyApiBase } from "../api/client";
 import { fetchProductBySku } from "../api/products";
 import {
   createVtonJob,
@@ -725,7 +726,7 @@ function TryOn() {
                       </div>
                       <div className="vton-view-image-container">
                         <img
-                          src={`http://127.0.0.1:8000${vtonResults.views.front.url}`}
+                          src={`${getBodyApiBase()}${vtonResults.views.front.url}`}
                           alt="Front virtual try-on view"
                           className="vton-view-image"
                           onClick={() => setSelectedZoomView(vtonResults.views.front)}
@@ -737,7 +738,7 @@ function TryOn() {
                           {vtonResults.views.front.description || "High-fidelity frontal try-on with texture transfer."}
                         </p>
                         <a
-                          href={`http://127.0.0.1:8000${vtonResults.views.front.url}`}
+                          href={`${getBodyApiBase()}${vtonResults.views.front.url}`}
                           download={`front_${vtonResults.job_id}.png`}
                           className="vton-download-btn"
                         >
@@ -756,7 +757,7 @@ function TryOn() {
                       </div>
                       <div className="vton-view-image-container">
                         <img
-                          src={`http://127.0.0.1:8000${vtonResults.views.side.url}`}
+                          src={`${getBodyApiBase()}${vtonResults.views.side.url}`}
                           alt="Side virtual try-on view"
                           className="vton-view-image"
                           onClick={() => setSelectedZoomView(vtonResults.views.side)}
@@ -768,7 +769,7 @@ function TryOn() {
                           {vtonResults.views.side.disclaimer || "Lateral profile view depicting side seam and sleeve drape."}
                         </p>
                         <a
-                          href={`http://127.0.0.1:8000${vtonResults.views.side.url}`}
+                          href={`${getBodyApiBase()}${vtonResults.views.side.url}`}
                           download={`side_${vtonResults.job_id}.png`}
                           className="vton-download-btn"
                         >
@@ -787,7 +788,7 @@ function TryOn() {
                       </div>
                       <div className="vton-view-image-container">
                         <img
-                          src={`http://127.0.0.1:8000${vtonResults.views.back.url}`}
+                          src={`${getBodyApiBase()}${vtonResults.views.back.url}`}
                           alt="Back virtual try-on view"
                           className="vton-view-image"
                           onClick={() => setSelectedZoomView(vtonResults.views.back)}
@@ -799,7 +800,7 @@ function TryOn() {
                           {vtonResults.views.back.disclaimer || "Dorsal rear view depicting back silhouette and neckline finish."}
                         </p>
                         <a
-                          href={`http://127.0.0.1:8000${vtonResults.views.back.url}`}
+                          href={`${getBodyApiBase()}${vtonResults.views.back.url}`}
                           download={`back_${vtonResults.job_id}.png`}
                           className="vton-download-btn"
                         >
@@ -844,7 +845,7 @@ function TryOn() {
                 </strong>
                 <button type="button" onClick={() => setSelectedZoomView(null)} style={{ border: "none", background: "none", fontSize: "16px", cursor: "pointer", fontWeight: 900 }}>✕</button>
               </div>
-              <img src={`http://127.0.0.1:8000${selectedZoomView.url}`} alt="Zoomed view" style={{ width: "100%", display: "block" }} />
+              <img src={`${getBodyApiBase()}${selectedZoomView.url}`} alt="Zoomed view" style={{ width: "100%", display: "block" }} />
             </div>
           </div>
         )}

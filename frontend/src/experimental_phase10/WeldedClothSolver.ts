@@ -435,6 +435,8 @@ export class WeldedClothSolver {
     const tempBlends: number[] = [];
     const tempInvMass: number[] = [];
     const tempCollar: number[] = [];
+    const tempPocketVerts: number[] = [];
+    const tempFrontTorsoVerts: number[] = [];
     const weldedTris: [number, number, number][] = [];
 
     const quantKey = (x: number, y: number, z: number) =>
@@ -443,6 +445,12 @@ export class WeldedClothSolver {
     garmentRoot.updateMatrixWorld(true);
     const gBox = new THREE.Box3().setFromObject(garmentRoot);
     const gHalfWidth = Number.isFinite(gBox.max.x - gBox.min.x) ? Math.max(0.18, (gBox.max.x - gBox.min.x) * 0.5) : 0.35;
+    const gCenterX = Number.isFinite(gBox.min.x + gBox.max.x) ? 0.5 * (gBox.min.x + gBox.max.x) : 0.0;
+    const gMaxY = Number.isFinite(gBox.max.y) ? gBox.max.y : 1.38;
+    const gMinY = Number.isFinite(gBox.min.y) ? gBox.min.y : 0.70;
+    const gSpanY = Math.max(0.35, gMaxY - gMinY);
+    const underarmY = gMaxY - Math.min(0.36, gSpanY * 0.52);
+    const shoulderCapY = gMaxY - Math.min(0.24, gSpanY * 0.34);
     let shoulderAnchorX = Math.min(0.21, Math.max(0.14, gHalfWidth * 0.46));
     const bUpL = this.bones.get('upperarm01.L');
     const bUpR = this.bones.get('upperarm01.R');
@@ -469,11 +477,15 @@ export class WeldedClothSolver {
       const isCollarMesh = mesh.name.includes('COLLAR');
       const isSleeveL = mesh.name.includes('SLEEVE-L');
       const isSleeveR = mesh.name.includes('SLEEVE-R');
+      const isPocketMesh = mesh.name.includes('POCKET');
+      const isFrontTorsoMesh = mesh.name.includes('FRONT-TORSO');
+      const isExcludedTorsoPanel = isCollarMesh || mesh.name.includes('HEM') || isPocketMesh;
 
       for (let i = 0; i < vCount; i++) {
         const x = posAttr.getX(i);
         const y = posAttr.getY(i);
         const z = posAttr.getZ(i);
+        const relX = x - gCenterX;
         const k = quantKey(x, y, z);
         let pIdx = spatialMap.get(k);
         if (pIdx === undefined) {
@@ -487,15 +499,34 @@ export class WeldedClothSolver {
 
           let side = 0;
           let blend = 0.0;
-          if (isSleeveL || x > shoulderAnchorX + 0.02) {
+          if (isSleeveL) {
             side = 1;
-            blend = Math.min(1.0, Math.max(0.0, (x - shoulderAnchorX) / sleeveBlendWidth));
-          } else if (isSleeveR || x < -(shoulderAnchorX + 0.02)) {
+            blend = Math.min(1.0, Math.max(0.22, (relX - shoulderAnchorX) / sleeveBlendWidth));
+          } else if (isSleeveR) {
             side = -1;
-            blend = Math.min(1.0, Math.max(0.0, (-x - shoulderAnchorX) / sleeveBlendWidth));
+            blend = Math.min(1.0, Math.max(0.22, (-relX - shoulderAnchorX) / sleeveBlendWidth));
+          } else if (!isExcludedTorsoPanel && y >= shoulderCapY) {
+            if (relX > shoulderAnchorX + 0.025) {
+              side = 1;
+              blend = Math.min(0.45, Math.max(0.0, (relX - shoulderAnchorX) / sleeveBlendWidth));
+            } else if (relX < -(shoulderAnchorX + 0.025)) {
+              side = -1;
+              blend = Math.min(0.45, Math.max(0.0, (-relX - shoulderAnchorX) / sleeveBlendWidth));
+            }
+          } else if (!isExcludedTorsoPanel && !mesh.name.includes('PANEL-') && y >= underarmY) {
+            // Single-mesh fallback (e.g. legacy TSH-WW-CREW-001): tag only above underarm seam
+            if (relX > shoulderAnchorX + 0.025) {
+              side = 1;
+              blend = Math.min(1.0, Math.max(0.0, (relX - shoulderAnchorX) / sleeveBlendWidth));
+            } else if (relX < -(shoulderAnchorX + 0.025)) {
+              side = -1;
+              blend = Math.min(1.0, Math.max(0.0, (-relX - shoulderAnchorX) / sleeveBlendWidth));
+            }
           }
           tempSides.push(side);
           tempBlends.push(blend);
+          if (isPocketMesh) tempPocketVerts.push(pIdx);
+          if (isFrontTorsoMesh) tempFrontTorsoVerts.push(pIdx);
         } else {
           if (isCollarMesh) {
             tempInvMass[pIdx] = 0.25;
@@ -612,6 +643,32 @@ export class WeldedClothSolver {
           cLen.push(bLen);
           cKind.push(ConstraintKind.BEND);
           this.bendingCount++;
+        }
+      }
+    }
+
+    // Topstitch floating surface pocket panels onto underlying front-torso particles so pockets do not slide down
+    if (tempPocketVerts.length > 0 && tempFrontTorsoVerts.length > 0) {
+      for (const pIdx of tempPocketVerts) {
+        let best1 = -1, best2 = -1;
+        let d1 = Infinity, d2 = Infinity;
+        for (const tIdx of tempFrontTorsoVerts) {
+          if (tIdx === pIdx) continue;
+          const d = dist(pIdx, tIdx);
+          if (d < d1) {
+            d2 = d1; best2 = best1;
+            d1 = d; best1 = tIdx;
+          } else if (d < d2) {
+            d2 = d; best2 = tIdx;
+          }
+        }
+        if (best1 >= 0 && d1 < 0.06) {
+          cA.push(pIdx); cB.push(best1); cLen.push(Math.max(0.001, d1)); cKind.push(ConstraintKind.WARP);
+          this.structuralCount++;
+        }
+        if (best2 >= 0 && d2 < 0.06) {
+          cA.push(pIdx); cB.push(best2); cLen.push(Math.max(0.001, d2)); cKind.push(ConstraintKind.WARP);
+          this.structuralCount++;
         }
       }
     }
@@ -875,20 +932,20 @@ export class WeldedClothSolver {
           const targetY = tyT + (tyA - tyT) * blend;
           const targetZ = tzT + (tzA - tzT) * blend;
 
-          const pull = (0.06 + this.fabric.recoveryStiffness * 0.40) * blend;
+          const pull = (0.04 + this.fabric.recoveryStiffness * 0.18) * blend;
           nx += (targetX - nx) * pull;
           ny += (targetY - ny) * pull;
           nz += (targetZ - nz) * pull;
         } else if (this.isCollar[i]) {
           // Soft elastic neckline anchor: moves with spine01 without rigid clamping
-          nx += (txHi - nx) * 0.16;
-          ny += (tyHi - ny) * 0.16;
-          nz += (tzHi - nz) * 0.16;
+          nx += (txHi - nx) * 0.14;
+          ny += (tyHi - ny) * 0.14;
+          nz += (tzHi - nz) * 0.14;
         } else {
-          // Gentle fabric-dependent torso memory so cloth drapes naturally under gravity
-          const rec = this.fabric.recoveryStiffness * 0.20;
+          // Light torso pose-frame stabilization so cloth drapes freely under XPBD/collision without fighting skin
+          const rec = this.fabric.recoveryStiffness * 0.018;
           nx += (txT - nx) * rec;
-          ny += (tyT - ny) * (rec * 0.30);
+          ny += (tyT - ny) * (rec * 0.25);
           nz += (tzT - nz) * rec;
         }
 
@@ -897,14 +954,7 @@ export class WeldedClothSolver {
         this.pos[ix + 2] = nz;
       }
 
-      // 2. Solve XPBD constraints with Lagrange multipliers (3 passes keep structural edges accurate & prevent fake gravity stretch)
-      solveConstraintsPass();
-      solveConstraintsPass();
-      if (s === substeps - 1) {
-        solveConstraintsPass();
-      }
-
-      // 3. Hybrid anatomical collision (capsules + swept CCD every substep; spatial-hash mesh on substeps 0 & 3)
+      // 2. Hybrid anatomical collision first, then XPBD constraint projection so edge strains equalize cleanly
       const colStats = this.collider.resolveCollisions(
         this.pos,
         this.invMass,
@@ -912,12 +962,29 @@ export class WeldedClothSolver {
         thicknessM,
         s === 0 || s === substeps - 1,
         this.prevPos,
-        s === substeps - 1 ? 0.96 : 0.70
+        s === substeps - 1 ? 0.90 : 0.72
       );
       stepColMs += colStats.collisionTimeMs;
       stepCapCorr += colStats.capsuleCorrections;
       stepMeshCorr += colStats.meshCorrections;
       stepTunnel += colStats.tunnelingIncidents;
+
+      // 3. Solve XPBD constraints after collision push to prevent residual stripe-stretch artifacts
+      solveConstraintsPass();
+      solveConstraintsPass();
+      if (s === substeps - 1) {
+        // Gentle safety skin check + final constraint relaxation so deep pockets stay outside skin and smooth
+        this.collider.resolveCollisions(
+          this.pos,
+          this.invMass,
+          this.particleCount,
+          thicknessM * 0.65,
+          true,
+          undefined,
+          0.55
+        );
+        solveConstraintsPass();
+      }
     }
 
     this.lastCollisionMs = stepColMs;

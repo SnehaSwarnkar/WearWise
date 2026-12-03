@@ -252,6 +252,33 @@ export default function AvatarCreateWizard() {
     }
   };
 
+  const SAFE_CONTROL_BOUNDS: Record<keyof BodyShapeControls, [number, number]> = {
+    shoulder_width: [0.1, 0.9],
+    chest_fullness: [0.1, 0.9],
+    arm_fullness: [0.1, 0.9],
+    waist_definition: [0.15, 0.85],
+    belly_fullness: [0.1, 0.85],
+    hip_fullness: [0.15, 0.85],
+    thigh_fullness: [0.2, 0.8],
+    calf_fullness: [0.15, 0.85],
+  };
+
+  const clampControl = (key: keyof BodyShapeControls, val: number): number => {
+    const [lo, hi] = SAFE_CONTROL_BOUNDS[key];
+    return Math.min(hi, Math.max(lo, Number(val.toFixed(2))));
+  };
+
+  const getClampedControls = (): BodyShapeControls => ({
+    shoulder_width: clampControl('shoulder_width', controls.shoulder_width),
+    chest_fullness: clampControl('chest_fullness', controls.chest_fullness),
+    belly_fullness: clampControl('belly_fullness', controls.belly_fullness),
+    waist_definition: clampControl('waist_definition', controls.waist_definition),
+    arm_fullness: clampControl('arm_fullness', controls.arm_fullness),
+    hip_fullness: clampControl('hip_fullness', controls.hip_fullness),
+    thigh_fullness: clampControl('thigh_fullness', controls.thigh_fullness),
+    calf_fullness: clampControl('calf_fullness', controls.calf_fullness),
+  });
+
   const handleApplySliders = async () => {
     if (!existingProfile) return;
     setError(null);
@@ -259,7 +286,7 @@ export default function AvatarCreateWizard() {
     try {
       const updated = await apiClient.updateControls(existingProfile.profile_id, {
         expected_revision: existingProfile.current_revision,
-        controls,
+        controls: getClampedControls(),
       });
       setExistingProfile((prev) => (prev ? { ...prev, ...updated } : updated));
       await generateForProfile(updated.profile_id);
@@ -283,7 +310,7 @@ export default function AvatarCreateWizard() {
     try {
       const updated = await apiClient.updateControls(existingProfile.profile_id, {
         expected_revision: existingProfile.current_revision,
-        controls,
+        controls: getClampedControls(),
       });
       setExistingProfile((prev) => (prev ? { ...prev, ...updated } : updated));
       await generateForProfile(updated.profile_id);
@@ -590,30 +617,35 @@ export default function AvatarCreateWizard() {
 
                         {isOpen && (
                           <div style={{ padding: '14px', display: 'flex', flexDirection: 'column', gap: '14px' }}>
-                            {grp.items.map((sl) => (
-                              <div key={sl.key}>
-                                <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '12px', fontWeight: 800, marginBottom: '4px' }}>
-                                  <span>{sl.label}</span>
-                                  <span>{Math.round(controls[sl.key] * 100)}%</span>
+                            {grp.items.map((sl) => {
+                              const [cMin, cMax] = SAFE_CONTROL_BOUNDS[sl.key];
+                              const clampedVal = clampControl(sl.key, controls[sl.key]);
+                              const pct = Math.round(((clampedVal - cMin) / (cMax - cMin)) * 100);
+                              return (
+                                <div key={sl.key}>
+                                  <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '12px', fontWeight: 800, marginBottom: '4px' }}>
+                                    <span>{sl.label}</span>
+                                    <span>{pct}%</span>
+                                  </div>
+                                  <input
+                                    type="range"
+                                    min={cMin}
+                                    max={cMax}
+                                    step={0.01}
+                                    value={clampedVal}
+                                    onChange={(e) => {
+                                      setControlsDirty(true);
+                                      setControls((prev) => ({ ...prev, [sl.key]: clampControl(sl.key, parseFloat(e.target.value)) }));
+                                    }}
+                                    style={{ width: '100%', accentColor: '#ff3d9a' }}
+                                  />
+                                  <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '10px', color: '#6b7280' }}>
+                                    <span>{sl.minLabel}</span>
+                                    <span>{sl.maxLabel}</span>
+                                  </div>
                                 </div>
-                                <input
-                                  type="range"
-                                  min={0}
-                                  max={1}
-                                  step={0.02}
-                                  value={controls[sl.key]}
-                                  onChange={(e) => {
-                                    setControlsDirty(true);
-                                    setControls((prev) => ({ ...prev, [sl.key]: parseFloat(e.target.value) }));
-                                  }}
-                                  style={{ width: '100%', accentColor: '#ff3d9a' }}
-                                />
-                                <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '10px', color: '#6b7280' }}>
-                                  <span>{sl.minLabel}</span>
-                                  <span>{sl.maxLabel}</span>
-                                </div>
-                              </div>
-                            ))}
+                              );
+                            })}
                           </div>
                         )}
                       </div>

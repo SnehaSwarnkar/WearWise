@@ -189,15 +189,16 @@ def record_audit_event(garment_id: str, sku: str, brand_id: str, event_type: str
 
 
 def compute_generation_input_hash(garment_doc: Dict[str, Any]) -> str:
-    """Deterministic SHA-256 of all inputs that affect 3D garment generation."""
-    tech_images = [
+    """Deterministic SHA-256 of all inputs that affect 3D garment geometry or public PBR texture."""
+    storefront_texture_images = [
         {"viewpoint": im.get("viewpoint"), "sha256": im.get("sha256"), "roles": im.get("roles", [im.get("role")])}
         for im in garment_doc.get("images_meta", [])
-        if im.get("role") in ("technical_reference", "both")
-        or any(r in ("technical_reference", "both") for r in im.get("roles", []))
+        if im.get("role") in ("storefront_gallery", "both")
+        or any(r in ("storefront_gallery", "both") for r in (im.get("roles") or []))
     ]
     payload = {
         "sku": garment_doc.get("sku"),
+        "color_variant": garment_doc.get("color_variant"),
         "available_sizes": garment_doc.get("available_sizes", ["S", "M", "L"]),
         "pattern": {
             "pattern_mode": garment_doc.get("pattern", {}).get("pattern_mode"),
@@ -211,7 +212,7 @@ def compute_generation_input_hash(garment_doc: Dict[str, Any]) -> str:
         },
         "measurements": garment_doc.get("measurements", {}),
         "fabric_properties": garment_doc.get("fabric_properties", {}),
-        "technical_images": sorted(tech_images, key=lambda x: str(x.get("viewpoint"))),
+        "storefront_texture_images": sorted(storefront_texture_images, key=lambda x: str(x.get("viewpoint"))),
     }
     raw = json.dumps(payload, sort_keys=True, default=str).encode("utf-8")
     return hashlib.sha256(raw).hexdigest()
@@ -343,6 +344,34 @@ def execute_generation_pipeline(
     glb_paths_by_size: Dict[str, str] = {}
 
     try:
+        from app.services.garment_platform.pattern_garment_builder import PatternGarmentBuilder
+
+        atlas_out_path = str(rev_dir / f"{sku}_atlas_rev{next_rev}.png")
+        atlas_info = PatternGarmentBuilder.synthesize_garment_texture_atlas(
+            out_path=atlas_out_path,
+            images_meta=garment_doc.get("images_meta", []),
+            color_variant=garment_doc.get("color_variant"),
+            fabric_profile=fabric_cfg,
+            sku=sku,
+        )
+        texture_provenance = {
+            "geometry_source": atlas_info["geometry_source"],
+            "geometry_reconstructed_from_photos": atlas_info["geometry_reconstructed_from_photos"],
+            "graphics_and_layout_reconstructed": atlas_info["graphics_and_layout_reconstructed"],
+            "uv_layout_mode": atlas_info["uv_layout_mode"],
+            "uv_layout_shared_torso_sleeves": atlas_info["uv_layout_shared_torso_sleeves"],
+            "atlas_mode": atlas_info["atlas_mode"],
+            "texture_disclaimer": atlas_info["texture_disclaimer"],
+            "source_images_used": atlas_info["source_images_used"],
+            "unused_storefront_views": atlas_info.get("unused_storefront_views", []),
+            "excluded_technical_only_images": atlas_info["excluded_technical_only_images"],
+            "panel_provenance": atlas_info.get("panel_provenance", {}),
+            "atlas_regions_affected": atlas_info["atlas_regions_affected"],
+            "sampled_rgb": atlas_info["sampled_rgb"],
+            "color_variant_used": atlas_info["color_variant_used"],
+            "atlas_file": os.path.basename(atlas_info["atlas_path"]) if atlas_info["atlas_path"] else "garment_texture_diffuse.png",
+        }
+
         for sz in available_sizes:
             size_meas = meas_dict.get(sz, STANDARD_BOXY_CREW_MEASUREMENTS.get(sz, STANDARD_BOXY_CREW_MEASUREMENTS["M"]))
             out_glb = str(rev_dir / f"{sku}_{sz}_rev{next_rev}.glb")
@@ -357,6 +386,7 @@ def execute_generation_pipeline(
                 pocket_height_cm=pattern_cfg.get("pocket_height_cm"),
                 fabric_profile=fabric_cfg,
                 sku=sku,
+                texture_atlas_path=atlas_info["atlas_path"],
             )
             generated_meshes[sz] = mesh
             glb_paths_by_size[sz] = out_glb
@@ -423,6 +453,7 @@ def execute_generation_pipeline(
         qa_report["revision"] = next_rev
         qa_report["input_hash"] = input_hash
         qa_report["asset_sha256_map"] = asset_checksums
+        qa_report["texture_provenance"] = texture_provenance
         qa_report["stale"] = False
         qa_report["validation_source"] = f"WearWise Pattern-First QA Engine (rev{next_rev})"
 
@@ -455,8 +486,8 @@ def execute_generation_pipeline(
             {"stage": 5, "name": "3D spatial seam stitching", "status": "completed", "details": "Pattern-first 3D assembly"},
             {"stage": 6, "name": "Non-watertight cloth topology check", "status": "completed", "details": f"Euler={ref_mesh.get('euler_characteristic', -2)}"},
             {"stage": 7, "name": "Open boundary edge tagging", "status": "completed", "details": "Neckline, cuffs, hem open boundaries tagged"},
-            {"stage": 8, "name": "UV unwrapping and seam preservation", "status": "completed", "details": "UV bounds [0,1] validated"},
-            {"stage": 9, "name": "PBR diffuse & roughness atlas baking", "status": "completed", "details": f"Fabric {fabric_cfg.get('name', 'Waffle Knit')}"},
+            {"stage": 8, "name": "UV unwrapping and seam preservation", "status": "completed", "details": f"UV bounds [0,1] validated ({atlas_info.get('uv_layout_mode', 'disjoint_7_panel_v2')})"},
+            {"stage": 9, "name": "PBR diffuse & roughness atlas baking", "status": "completed", "details": f"{atlas_info['atlas_mode']} ({fabric_cfg.get('name', 'Waffle Knit')})"},
             {"stage": 10, "name": "Static mannequin spatial registration", "status": "completed", "details": "Static A-pose clearance verified"},
             {"stage": 11, "name": "Fabric physics metadata binding", "status": "completed", "details": f"{fabric_cfg.get('gsm', 240)} GSM bound"},
             {"stage": 12, "name": "SHA-256 asset checksum compilation", "status": "completed", "details": f"{len(asset_checksums)} GLBs hashed"},
@@ -488,6 +519,7 @@ def execute_generation_pipeline(
             "immutable": True,
             "source_pattern": pattern_cfg,
             "source_images": garment_doc.get("images_meta", []),
+            "texture_provenance": texture_provenance,
             "measurements": meas_dict,
             "material_profile": fabric_cfg,
             "mesh_assets": mesh_assets,
@@ -515,6 +547,7 @@ def execute_generation_pipeline(
             "mesh_assets": mesh_assets,
             "size_variants": size_variants_meta,
             "asset_checksums": asset_checksums,
+            "texture_provenance": texture_provenance,
             "qa_report": qa_report,
             "pipeline_stages": pipeline_stages,
             "status": garment_status,
@@ -537,6 +570,7 @@ def execute_generation_pipeline(
             "status": garment_status,
             "revision_status": rev_status,
             "confidence_level": qa_report.get("confidence_level"),
+            "texture_provenance": texture_provenance,
             "pipeline_stages": pipeline_stages,
             "qa_report": qa_report,
             "assets": mesh_assets,
@@ -931,21 +965,35 @@ def _publish_revision_locked(
             upsert=True,
         )
 
+    garment_updates = {
+        "status": "published",
+        "active_revision": rev,
+        "published_revision": rev,
+        "published_version": published_ver,
+        "published_at": now,
+        "published_by": publisher_id,
+        "downstream_stale": False,
+        "stale_reason": None,
+        "draft_dirty": False,
+        "try_on_mode": try_on_mode,
+        "try_on_capabilities": caps,
+        "manifest": manifest,
+        "size_variants": copied["size_variants"],
+        "mesh_assets": rev_doc.get("mesh_assets", {}),
+        "asset_checksums": rev_doc.get("asset_checksums", {}),
+        "qa_report": rev_doc.get("qa_report"),
+        "pipeline_stages": rev_doc.get("pipeline_stages", []),
+        "updated_at": now,
+    }
+    if rev_doc.get("texture_provenance") is not None:
+        garment_updates["texture_provenance"] = rev_doc["texture_provenance"]
+
     mongo.update_document(
         COLL_GARMENTS,
         {"id": garment_id},
-        {
-            "status": "published",
-            "published_revision": rev,
-            "published_version": published_ver,
-            "published_at": now,
-            "published_by": publisher_id,
-            "try_on_mode": try_on_mode,
-            "try_on_capabilities": caps,
-            "manifest": manifest,
-            "updated_at": now,
-        },
+        garment_updates,
     )
+    garment_doc.update(garment_updates)
     record_audit_event(garment_id, sku, brand_id, "REVISION_PUBLISHED", {"revision": rev, "publication_id": pub_id, "try_on_mode": try_on_mode})
     return {
         "garment_id": garment_id,

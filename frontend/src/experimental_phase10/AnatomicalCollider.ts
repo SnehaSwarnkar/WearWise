@@ -32,7 +32,7 @@ export interface CollisionStepStats {
   collisionTimeMs: number;
 }
 
-const TABLE_SIZE = 4096; // Power of 2 for fast bitmasking
+const TABLE_SIZE = 16384; // Power of 2 for fast bitmasking with low collision
 const CELL_SIZE = 0.055; // 5.5 cm spatial hash cell
 
 export class AnatomicalCollider {
@@ -83,9 +83,21 @@ export class AnatomicalCollider {
 
   // Flat spatial hash (head[hash] -> entryIdx, next[entryIdx], triId[entryIdx])
   private hashHead = new Int32Array(TABLE_SIZE);
-  private entryTri = new Int32Array(65536);
-  private entryNext = new Int32Array(65536);
+  private entryTri = new Int32Array(131072);
+  private entryNext = new Int32Array(131072);
   private entryCount = 0;
+
+  private ensureEntryCapacity(required: number): void {
+    if (required <= this.entryTri.length) return;
+    let newCap = this.entryTri.length * 2;
+    while (newCap < required) newCap *= 2;
+    const nextTri = new Int32Array(newCap);
+    nextTri.set(this.entryTri);
+    const nextLinks = new Int32Array(newCap);
+    nextLinks.set(this.entryNext);
+    this.entryTri = nextTri;
+    this.entryNext = nextLinks;
+  }
   private triVisited = new Uint32Array(0);
   private visitStamp = 1;
 
@@ -145,7 +157,7 @@ export class AnatomicalCollider {
       if (y > maxY) maxY = y;
     }
     this.maxAvatarY = maxY;
-    const minKeepY = maxY * 0.42;
+    const minKeepY = maxY * 0.34; // Include thighs/pelvis/hem cleanly for boxy & longer tops
     const maxKeepY = maxY * 0.94;
     const maxKeepX = Math.max(0.55, maxY * 0.52);
     const oldToNew = new Int32Array(totalV).fill(-1);
@@ -387,7 +399,9 @@ export class AnatomicalCollider {
       for (let gx = x0; gx <= x1; gx++) {
         for (let gy = y0; gy <= y1; gy++) {
           for (let gz = z0; gz <= z1; gz++) {
-            if (this.entryCount >= this.entryTri.length) break;
+            if (this.entryCount >= this.entryTri.length) {
+              this.ensureEntryCapacity(this.entryCount + 1);
+            }
             const h = ((gx * 73856093) ^ (gy * 19349663) ^ (gz * 83492791)) & (TABLE_SIZE - 1);
             const e = this.entryCount++;
             this.entryTri[e] = t;

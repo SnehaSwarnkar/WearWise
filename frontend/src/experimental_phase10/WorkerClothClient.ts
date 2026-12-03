@@ -44,6 +44,7 @@ export class WorkerClothClient {
     vertCount: number;
     origMatColor?: THREE.Color;
     origVertexColors?: boolean;
+    origMap?: THREE.Texture | null;
   }[] = [];
   private mainBones = new Map<string, THREE.Bone>();
   private mainRestQuats = new Map<string, THREE.Quaternion>();
@@ -284,6 +285,7 @@ export class WorkerClothClient {
         vertCount: posAttr.count,
         origMatColor: mat?.color ? mat.color.clone() : undefined,
         origVertexColors: Boolean(mat?.vertexColors),
+        origMap: mat?.map ?? null,
       });
     });
     this.latestStrain = new Float32Array(nextIdx);
@@ -357,9 +359,11 @@ export class WorkerClothClient {
       if (!mat) continue;
       if (mode === 'strain') {
         mat.vertexColors = true;
+        mat.map = null;
         if (mat.color) mat.color.setHex(0xffffff);
       } else {
         mat.vertexColors = Boolean(b.origVertexColors);
+        mat.map = b.origMap ?? null;
         if (mat.color && b.origMatColor) mat.color.copy(b.origMatColor);
       }
       mat.needsUpdate = true;

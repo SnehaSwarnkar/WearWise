@@ -6,7 +6,7 @@ import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import Header from '../pages/Header';
 import { addToCart } from '../api/cart';
 import { apiClient, devAuthHeaderProvider, getBodyApiBase } from '../api/client';
-import { fetchProductBySku } from '../api/products';
+import { fetchProductBySku, fetchProducts } from '../api/products';
 import { ARTICULATED_POSES } from './ArticulatedPoseLibrary';
 import { StrainRegionSummary } from './WeldedClothSolver';
 import { ClothVisualizationMode, WorkerClothClient } from './WorkerClothClient';
@@ -72,10 +72,26 @@ const PRESET_AVATAR_PROFILES: AvatarOption[] = [
   },
 ];
 
+interface TextureProvenanceSummary {
+  atlas_mode?: string;
+  uv_layout_mode?: string;
+  geometry_source?: string;
+  geometry_reconstructed_from_photos?: boolean;
+  panel_provenance?: Record<
+    string,
+    { mapping_mode?: string; source_viewpoint?: string | null; fallback_reason?: string | null }
+  >;
+  unused_storefront_views?: { viewpoint?: string; reason?: string }[];
+  excluded_technical_count?: number;
+  color_variant_used?: string | null;
+  texture_disclaimer?: string;
+}
+
 interface ResolvedGarmentAsset {
   garment_id: string;
   sku: string;
   name: string;
+  color_variant?: string;
   status: string;
   revision: number;
   size: string;
@@ -88,6 +104,7 @@ interface ResolvedGarmentAsset {
   };
   measurements?: Record<string, any>;
   all_size_measurements?: Record<string, Record<string, any>>;
+  texture_provenance?: TextureProvenanceSummary | null;
 }
 
 const CONSUMER_POSES = [
@@ -99,9 +116,6 @@ const CONSUMER_POSES = [
   { id: 'P9', label: 'Leaning Forward' },
 ];
 
-const DEFAULT_SIZE_CHEST: Record<string, number> = { S: 96, M: 104, L: 112 };
-const DEFAULT_SIZE_SHOULDER: Record<string, number> = { S: 43, M: 46, L: 49 };
-
 function mapFabricToSolverId(backendFabricId?: string): string {
   if (!backendFabricId) return 'waffle_knit_240';
   if (backendFabricId.includes('poplin')) return 'rigid_poplin_140';
@@ -110,15 +124,15 @@ function mapFabricToSolverId(backendFabricId?: string): string {
 
 type FitLabel = 'Too tight' | 'Snug fit' | 'Regular fit' | 'Relaxed fit' | 'Too loose' | 'Recommendation unavailable';
 
-function classifyFit(chestEase: number, shoulderEase: number): FitLabel {
-  if (chestEase < 0 || shoulderEase < -1.5) return 'Too tight';
+function classifyFit(chestEase: number, shoulderEase: number | null): FitLabel {
+  if (chestEase < 0 || (shoulderEase !== null && shoulderEase < -1.5)) return 'Too tight';
   if (chestEase < 5) return 'Snug fit';
   if (chestEase <= 12) return 'Regular fit';
   if (chestEase <= 20) return 'Relaxed fit';
   return 'Too loose';
 }
 
-function describeFitReason(size: string, fit: FitLabel, chestEase: number): string {
+function describeFitReason(size: string, fit: FitLabel, chestEase: number | null): string {
   if (fit === 'Regular fit') {
     return `Size ${size} is closest to your body measurements and should provide a comfortable everyday fit.`;
   }
@@ -126,7 +140,8 @@ function describeFitReason(size: string, fit: FitLabel, chestEase: number): stri
     return `Size ${size} sits closer across the chest and shoulders for a tailored feel.`;
   }
   if (fit === 'Relaxed fit') {
-    return `Size ${size} gives extra room through the chest (+${chestEase.toFixed(0)} cm) for a looser silhouette.`;
+    const easeNote = chestEase !== null ? ` (+${chestEase.toFixed(0)} cm)` : '';
+    return `Size ${size} gives extra room through the chest${easeNote} for a looser silhouette.`;
   }
   if (fit === 'Too tight') {
     return `Size ${size} may feel tight across the chest or shoulders. Consider sizing up.`;
@@ -138,8 +153,8 @@ function describeFitReason(size: string, fit: FitLabel, chestEase: number): stri
 }
 
 function zoneLabel(pct: number): { text: string; bg: string; color: string } {
-  if (pct >= 5.0) return { text: 'Tight', bg: '#fee2e2', color: '#991b1b' };
-  if (pct >= 2.6) return { text: 'Snug', bg: '#fef3c7', color: '#92400e' };
+  if (pct >= 4.8) return { text: 'Tight', bg: '#fee2e2', color: '#991b1b' };
+  if (pct >= 2.2) return { text: 'Snug', bg: '#fef3c7', color: '#92400e' };
   if (pct >= 1.2) return { text: 'Fitted', bg: '#ecfccb', color: '#3f6212' };
   return { text: 'Comfortable', bg: '#dcfce7', color: '#166534' };
 }
@@ -153,17 +168,31 @@ async function loadGltfFromUrl(loader: GLTFLoader, url: string, withCreds = fals
     headers: devAuthHeaderProvider.getAuthHeaders(),
     cache: 'no-store',
   });
-  if (!resp.ok) throw new Error('Asset unavailable');
+  if (!resp.ok) {
+    let detail = `${resp.status} ${resp.statusText}`;
+    try {
+      const payload = await resp.json();
+      detail = payload?.error?.message || payload?.detail || detail;
+    } catch {
+      // ignore non-JSON body
+    }
+    throw new Error(`Failed to load 3D asset from ${url} (${detail})`);
+  }
   const buf = await resp.arrayBuffer();
   return new Promise((res, rej) => loader.parse(buf, '', res, rej));
 }
 
 export default function ExperimentalTryOnPage() {
   const [searchParams, setSearchParams] = useSearchParams();
-  const sku = searchParams.get('sku') || 'TSH-WW-PHASE11-ACCEPTANCE-001';
+  const explicitSku = (searchParams.get('sku') || '').trim();
   const requestedRev = searchParams.get('revision');
-  const selectedColor = searchParams.get('color') || 'Coral Pink';
-  const [selectedSize, setSelectedSize] = useState<string>(searchParams.get('size') || 'M');
+  const urlColor = (searchParams.get('color') || '').trim();
+  const urlSize = (searchParams.get('size') || 'M').trim().toUpperCase();
+  const [selectedSize, setSelectedSize] = useState<string>(urlSize || 'M');
+
+  const [catalogOptions, setCatalogOptions] = useState<any[]>([]);
+  const [catalogLoaded, setCatalogLoaded] = useState<boolean>(false);
+  const [resolvedDefaultSku, setResolvedDefaultSku] = useState<string>('');
 
   const [avatarOptions, setAvatarOptions] = useState<AvatarOption[]>(PRESET_AVATAR_PROFILES);
   const [selectedAvatarId, setSelectedAvatarId] = useState<string>(PRESET_AVATAR_PROFILES[0].id);
@@ -172,6 +201,56 @@ export default function ExperimentalTryOnPage() {
   const [catalogProduct, setCatalogProduct] = useState<any>(null);
   const [loadState, setLoadState] = useState<'loading' | 'ready' | 'error'>('loading');
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  useEffect(() => {
+    setSelectedSize(urlSize || 'M');
+  }, [urlSize]);
+
+  useEffect(() => {
+    let alive = true;
+    fetchProducts()
+      .then((list) => {
+        if (!alive) return;
+        const rows = Array.isArray(list) ? list : [];
+        const ready3d = rows.filter(
+          (p: any) =>
+            p?.sku &&
+            (p?.tryOnCapabilities ? Boolean(p.tryOnCapabilities.threeDTryOnEnabled) : p?.try_on_mode !== 'IMAGE_ONLY')
+        );
+        setCatalogOptions(ready3d);
+        if (!explicitSku) {
+          const customPublished = ready3d.find(
+            (p: any) =>
+              p?.published_revision != null &&
+              p.sku !== 'TSH-WW-CREW-001' &&
+              p.sku !== 'TSH-WW-PHASE11-ACCEPTANCE-001' &&
+              p.sku !== 'TSH-WW-ACCEPTANCE-001'
+          );
+          const fallback3d =
+            customPublished ||
+            ready3d.find((p: any) => p.sku === 'TSH-WW-CREW-001') ||
+            ready3d[0] ||
+            null;
+          setResolvedDefaultSku(fallback3d?.sku || '');
+        }
+      })
+      .catch(() => {
+        if (alive) setCatalogOptions([]);
+      })
+      .finally(() => {
+        if (alive) setCatalogLoaded(true);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [explicitSku]);
+
+  const sku = explicitSku || resolvedDefaultSku;
+  const selectedColor =
+    urlColor ||
+    garmentMeta?.color_variant ||
+    (Array.isArray(catalogProduct?.colors) ? catalogProduct.colors[0] : '') ||
+    '';
 
   const [activePoseId, setActivePoseId] = useState<string>('P0');
   const [paused, setPaused] = useState<boolean>(false);
@@ -239,6 +318,17 @@ export default function ExperimentalTryOnPage() {
     setErrorMsg(null);
     setCartMsg(null);
 
+    if (!sku) {
+      if (!catalogLoaded) {
+        return;
+      }
+      setCatalogProduct(null);
+      setGarmentMeta(null);
+      setLoadState('error');
+      setErrorMsg('No published 3D-enabled garments are currently available in the catalog.');
+      return;
+    }
+
     try {
       const prod = await fetchProductBySku(sku).catch(() => null);
       setCatalogProduct(prod);
@@ -247,7 +337,7 @@ export default function ExperimentalTryOnPage() {
         setLoadState('error');
         setErrorMsg(
           prod.tryOnCapabilities.threeDDisabledReason ||
-            'Interactive 3D Try-On is disabled by the seller for this item.'
+            `Interactive 3D Try-On is disabled by the seller for '${sku}'.`
         );
         return;
       }
@@ -256,18 +346,41 @@ export default function ExperimentalTryOnPage() {
       const metaUrl = `${BODY_ENGINE_BASE}/api/v1/merchant/garments/${encodeURIComponent(sku)}/shopper-asset?size=${encodeURIComponent(selectedSize)}${revQuery}`;
       const res = await fetch(metaUrl, { cache: 'no-store' });
       if (!res.ok) {
-        throw new Error('This garment or size is currently unavailable for try-on.');
+        let detail = `HTTP ${res.status} ${res.statusText}`;
+        try {
+          const payload = await res.json();
+          detail = payload?.error?.message || payload?.detail || detail;
+        } catch {
+          // ignore non-JSON body
+        }
+        throw new Error(`3D garment unavailable for ${sku} (${detail})`);
       }
       const meta: ResolvedGarmentAsset = await res.json();
+      if (!meta?.asset_url || (meta.sku && meta.sku !== sku)) {
+        throw new Error(`Garment asset resolution mismatch for SKU '${sku}'.`);
+      }
+      const usesPrototypeUrl =
+        meta.asset_url.includes('prototype-preview/TSH-WW-CREW-001') ||
+        meta.asset_url.startsWith('/garments/TSH-WW-CREW-001');
+      const isCustomOrModified =
+        sku !== 'TSH-WW-CREW-001' ||
+        (Boolean(meta.texture_provenance?.atlas_mode) &&
+          meta.texture_provenance?.atlas_mode !== 'prototype_default_atlas');
+      if (usesPrototypeUrl && isCustomOrModified) {
+        throw new Error(
+          `Refusing fallback to default Coral Pink prototype for custom garment '${sku}'. Rebuild and re-publish this garment in Seller Studio.`
+        );
+      }
+
       setGarmentMeta(meta);
       setFabricChoice(mapFabricToSolverId(meta.fabric_profile?.id));
       setLoadState('ready');
-    } catch {
+    } catch (err: any) {
       setGarmentMeta(null);
       setLoadState('error');
-      setErrorMsg('We could not load the 3D preview for this garment and size right now. Please try another size or return to the shop.');
+      setErrorMsg(err?.message || `Unable to load the 3D preview for garment '${sku}' (Size ${selectedSize}).`);
     }
-  }, [sku, selectedSize, requestedRev]);
+  }, [sku, selectedSize, requestedRev, catalogLoaded]);
 
   useEffect(() => {
     resolveAndLoad();
@@ -275,7 +388,11 @@ export default function ExperimentalTryOnPage() {
 
   useEffect(() => {
     const container = mountRef.current;
-    if (!container || loadState !== 'ready' || !garmentMeta) return;
+    if (!container) return;
+    if (loadState !== 'ready' || !garmentMeta) {
+      container.innerHTML = '';
+      return;
+    }
 
     const scene = new THREE.Scene();
     scene.background = new THREE.Color('#5a0b23');
@@ -337,20 +454,73 @@ export default function ExperimentalTryOnPage() {
         avatarScene.updateMatrixWorld(true);
         let neckBone: THREE.Object3D | null = null;
         let chestBone: THREE.Object3D | null = null;
+        let spine03Bone: THREE.Object3D | null = null;
+        let upperArmL: THREE.Object3D | null = null;
+        let upperArmR: THREE.Object3D | null = null;
         avatarScene.traverse((o) => {
           if (o.name === 'neck01') neckBone = o;
           if (o.name === 'spine01') chestBone = o;
+          if (o.name === 'spine03') spine03Bone = o;
+          if (o.name === 'upperarm01.L' || o.name === 'upperarm01L') upperArmL = o;
+          if (o.name === 'upperarm01.R' || o.name === 'upperarm01R') upperArmR = o;
         });
 
-        // Align garment collar smoothly to the avatar's neck & upper-chest center
+        // Align garment torso centerline (X/Z) and neckline height (Y) to the avatar's actual upper-torso skin bounds
         if (neckBone || chestBone) {
           const avAnchor = new THREE.Vector3();
           const avChest = new THREE.Vector3();
+          const avWaist = new THREE.Vector3();
           if (neckBone) (neckBone as THREE.Object3D).getWorldPosition(avAnchor);
           if (chestBone) (chestBone as THREE.Object3D).getWorldPosition(avChest);
-          const targetAnchorX = neckBone ? avAnchor.x : avChest.x;
+          if (spine03Bone) (spine03Bone as THREE.Object3D).getWorldPosition(avWaist);
+
+          let torsoBandHalfW = 0.16;
+          if (upperArmL && upperArmR) {
+            const pL = new THREE.Vector3();
+            const pR = new THREE.Vector3();
+            (upperArmL as THREE.Object3D).getWorldPosition(pL);
+            (upperArmR as THREE.Object3D).getWorldPosition(pR);
+            torsoBandHalfW = Math.max(0.13, Math.min(0.20, pL.distanceTo(pR) * 0.42));
+          }
+
+          const targetAnchorXBase = neckBone ? avAnchor.x : avChest.x;
           const targetAnchorY = neckBone ? avAnchor.y - 0.015 : avChest.y + 0.14;
-          const targetAnchorZ = chestBone ? avChest.z + 0.01 : avAnchor.z + 0.015;
+          const bandMinY = spine03Bone ? avWaist.y : (neckBone ? avAnchor.y - 0.34 : avChest.y - 0.18);
+          const bandMaxY = neckBone ? avAnchor.y - 0.04 : avChest.y + 0.08;
+
+          let avTorsoMinX = Infinity, avTorsoMaxX = -Infinity;
+          let avTorsoMinZ = Infinity, avTorsoMaxZ = -Infinity;
+          const vTmp = new THREE.Vector3();
+          avatarScene.traverse((o) => {
+            const m = o as THREE.Mesh;
+            if (m.isMesh && m.geometry?.attributes?.position) {
+              const posAttr = m.geometry.attributes.position;
+              for (let i = 0; i < posAttr.count; i++) {
+                vTmp.fromBufferAttribute(posAttr, i).applyMatrix4(m.matrixWorld);
+                if (
+                  vTmp.y >= bandMinY &&
+                  vTmp.y <= bandMaxY &&
+                  Math.abs(vTmp.x - targetAnchorXBase) <= torsoBandHalfW
+                ) {
+                  if (vTmp.x < avTorsoMinX) avTorsoMinX = vTmp.x;
+                  if (vTmp.x > avTorsoMaxX) avTorsoMaxX = vTmp.x;
+                  if (vTmp.z < avTorsoMinZ) avTorsoMinZ = vTmp.z;
+                  if (vTmp.z > avTorsoMaxZ) avTorsoMaxZ = vTmp.z;
+                }
+              }
+            }
+          });
+
+          const targetAnchorX =
+            Number.isFinite(avTorsoMinX) && Number.isFinite(avTorsoMaxX)
+              ? 0.5 * (avTorsoMinX + avTorsoMaxX)
+              : targetAnchorXBase;
+          const targetAnchorZ =
+            Number.isFinite(avTorsoMinZ) && Number.isFinite(avTorsoMaxZ)
+              ? 0.5 * (avTorsoMinZ + avTorsoMaxZ)
+              : chestBone
+                ? avChest.z + 0.03
+                : avAnchor.z + 0.03;
 
           const collarBox = new THREE.Box3();
           const fullGarmentBox = new THREE.Box3();
@@ -368,6 +538,7 @@ export default function ExperimentalTryOnPage() {
               }
             }
           });
+
           const gRef = new THREE.Vector3();
           if (hasCollar) {
             collarBox.getCenter(gRef);
@@ -375,9 +546,36 @@ export default function ExperimentalTryOnPage() {
             fullGarmentBox.getCenter(gRef);
             gRef.y = fullGarmentBox.max.y - 0.04;
           }
-          const dx = targetAnchorX - gRef.x;
+
+          // Measure garment torso Z-center at upper-chest band (excluding sleeves/pocket/collar offset)
+          const gBandMaxY = gRef.y - 0.05;
+          const gBandMinY = gRef.y - 0.25;
+          let gMinX = Infinity, gMaxX = -Infinity;
+          let gMinZ = Infinity, gMaxZ = -Infinity;
+          garmentScene.traverse((o) => {
+            const m = o as THREE.Mesh;
+            if (!m.isMesh || !m.geometry?.attributes?.position) return;
+            if (m.name.includes('SLEEVE') || m.name.includes('POCKET') || m.name.includes('COLLAR')) return;
+            const posAttr = m.geometry.attributes.position;
+            for (let i = 0; i < posAttr.count; i++) {
+              const px = posAttr.getX(i);
+              const py = posAttr.getY(i);
+              const pz = posAttr.getZ(i);
+              if (py >= gBandMinY && py <= gBandMaxY && Math.abs(px - gRef.x) <= 0.18) {
+                if (px < gMinX) gMinX = px;
+                if (px > gMaxX) gMaxX = px;
+                if (pz < gMinZ) gMinZ = pz;
+                if (pz > gMaxZ) gMaxZ = pz;
+              }
+            }
+          });
+
+          const gTorsoX = Number.isFinite(gMinX) && Number.isFinite(gMaxX) ? 0.5 * (gMinX + gMaxX) : gRef.x;
+          const gTorsoZ = Number.isFinite(gMinZ) && Number.isFinite(gMaxZ) ? 0.5 * (gMinZ + gMaxZ) : gRef.z;
+
+          const dx = targetAnchorX - gTorsoX;
           const dy = targetAnchorY - gRef.y;
-          const dz = targetAnchorZ - gRef.z;
+          const dz = targetAnchorZ - gTorsoZ;
 
           garmentScene.traverse((o) => {
             const m = o as THREE.Mesh;
@@ -393,10 +591,10 @@ export default function ExperimentalTryOnPage() {
         const poseObj = ARTICULATED_POSES.find((p) => p.id === activePoseId);
         if (poseObj) client.setTargetPose(poseObj.state);
       })
-      .catch(() => {
+      .catch((err: any) => {
         if (disposed) return;
         setLoadState('error');
-        setErrorMsg('Unable to display the 3D garment right now. Please refresh or choose another size.');
+        setErrorMsg(err?.message || 'Unable to display the 3D garment right now. Please refresh or choose another size.');
       });
 
     let rafId = 0;
@@ -486,36 +684,52 @@ export default function ExperimentalTryOnPage() {
   const fitGuidance = useMemo(() => {
     const sizes = garmentMeta?.available_sizes?.length ? garmentMeta.available_sizes : ['S', 'M', 'L'];
     const allM = garmentMeta?.all_size_measurements || {};
-    const getDims = (sz: string) => {
-      const m = allM[sz] || (sz === selectedSize ? garmentMeta?.measurements : null) || {};
-      return {
-        chest: Number(m.chest_circumference_cm ?? m.chest_cm ?? DEFAULT_SIZE_CHEST[sz] ?? 104),
-        shoulder: Number(m.shoulder_width_cm ?? m.shoulder_cm ?? DEFAULT_SIZE_SHOULDER[sz] ?? 46),
-      };
+    const getDims = (sz: string): { chest: number; shoulder: number | null } | null => {
+      const m = allM[sz] || (sz === selectedSize ? garmentMeta?.measurements : null);
+      if (!m) return null;
+      const rawChest = m.chest_circumference_cm ?? m.chest_cm;
+      const halfChest = m.half_chest_width_cm;
+      const chest =
+        rawChest != null && Number.isFinite(Number(rawChest))
+          ? Number(rawChest)
+          : halfChest != null && Number.isFinite(Number(halfChest))
+            ? Number((Number(halfChest) * 2).toFixed(1))
+            : null;
+      if (chest === null) return null;
+      const rawShoulder = m.shoulder_breadth_cm ?? m.shoulder_width_cm ?? m.shoulder_cm;
+      const shoulder =
+        rawShoulder != null && Number.isFinite(Number(rawShoulder)) ? Number(rawShoulder) : null;
+      return { chest, shoulder };
     };
 
     const comparisons = sizes.map((sz) => {
       const d = getDims(sz);
+      if (!d || !Number.isFinite(activeAvatar.chestCm) || activeAvatar.chestCm <= 0) {
+        return { size: sz, chestEase: null as number | null, shoulderEase: null as number | null, fit: 'Recommendation unavailable' as FitLabel, dims: d };
+      }
       const chestEase = Number((d.chest - activeAvatar.chestCm).toFixed(1));
-      const shoulderEase = Number((d.shoulder - activeAvatar.shoulderCm).toFixed(1));
+      const shoulderEase = d.shoulder !== null ? Number((d.shoulder - activeAvatar.shoulderCm).toFixed(1)) : null;
       const fit = classifyFit(chestEase, shoulderEase);
       return { size: sz, chestEase, shoulderEase, fit, dims: d };
     });
 
-    const regularMatch = comparisons.find((c) => c.fit === 'Regular fit');
-    const snugMatch = comparisons.find((c) => c.fit === 'Snug fit');
-    const relaxedMatch = comparisons.find((c) => c.fit === 'Relaxed fit');
-    const recommended = regularMatch || snugMatch || relaxedMatch || null;
+    const pickClosest = (fitType: FitLabel, targetEase = 8.0) => {
+      const matches = comparisons.filter((c) => c.fit === fitType && c.chestEase !== null);
+      if (!matches.length) return null;
+      return matches.sort((a, b) => Math.abs((a.chestEase ?? 0) - targetEase) - Math.abs((b.chestEase ?? 0) - targetEase))[0];
+    };
+    const recommended = pickClosest('Regular fit', 8.0) || pickClosest('Snug fit', 4.0) || pickClosest('Relaxed fit', 14.0) || null;
     const currentComp = comparisons.find((c) => c.size === selectedSize) || comparisons[0];
 
     return {
       recommendedSize: recommended?.size || null,
       expectedFit: currentComp?.fit || 'Recommendation unavailable',
-      reason: recommended
-        ? describeFitReason(selectedSize, currentComp.fit, currentComp.chestEase)
-        : 'Your size recommendation is currently unavailable. Please check your body profile or size guide.',
+      reason:
+        currentComp && currentComp.fit !== 'Recommendation unavailable'
+          ? describeFitReason(selectedSize, currentComp.fit, currentComp.chestEase)
+          : 'Your size recommendation is currently unavailable because garment measurements are missing.',
       comparisons,
-      selectedDims: currentComp.dims,
+      selectedDims: currentComp?.dims || null,
     };
   }, [garmentMeta, activeAvatar, selectedSize]);
 
@@ -528,16 +742,24 @@ export default function ExperimentalTryOnPage() {
             <span style={{ fontSize: '12px', fontWeight: 800, letterSpacing: '0.8px', color: '#FF3D9A', textTransform: 'uppercase' }}>
               Virtual Fitting Room
             </span>
-            <h1 style={{ fontSize: '28px', fontWeight: 900, margin: '4px 0' }}>
-              {catalogProduct?.name || garmentMeta?.name || 'Boxy Crew Tee'}
+            <h1 data-testid="tryon-garment-heading" style={{ fontSize: '28px', fontWeight: 900, margin: '4px 0' }}>
+              {garmentMeta?.name || catalogProduct?.name || (sku || '3D Fitting Room')}
             </h1>
             <p style={{ fontSize: '15px', fontWeight: 700, margin: 0, color: '#151515' }}>
-              ₹{Number(catalogProduct?.price || 2999).toLocaleString('en-IN')} · Size {selectedSize}
+              ₹{Number(catalogProduct?.price ?? 2999).toLocaleString('en-IN')} · Size {selectedSize}
+              {sku ? ` · SKU ${sku}` : ''}
+              {selectedColor ? ` · ${selectedColor}` : ''}
             </p>
             <div style={{ marginTop: '6px' }}>
-              <Link to={`/product/${encodeURIComponent(sku)}`} style={{ fontSize: '12px', fontWeight: 800, color: '#151515', textDecoration: 'underline' }}>
-                ← Back to Product Details
-              </Link>
+              {sku ? (
+                <Link to={`/product/${encodeURIComponent(sku)}`} style={{ fontSize: '12px', fontWeight: 800, color: '#151515', textDecoration: 'underline' }}>
+                  ← Back to Product Details
+                </Link>
+              ) : (
+                <Link to="/explore" style={{ fontSize: '12px', fontWeight: 800, color: '#151515', textDecoration: 'underline' }}>
+                  ← Browse Storefront Catalog
+                </Link>
+              )}
             </div>
           </div>
           <div style={{ display: 'flex', gap: '10px', flexWrap: 'wrap' }}>
@@ -579,10 +801,23 @@ export default function ExperimentalTryOnPage() {
 
         {loadState === 'error' && (
           <div data-testid="tryon-error-banner" style={{ padding: '14px', background: '#fef2f2', border: '2px solid #dc2626', borderRadius: '10px', color: '#991b1b', marginBottom: '14px', fontSize: '13px', fontWeight: 700 }}>
-            {errorMsg}
-            <button type="button" onClick={resolveAndLoad} style={{ marginLeft: '12px', padding: '5px 12px', fontWeight: 800, borderRadius: '6px', border: '1px solid #991b1b', background: '#fff', cursor: 'pointer' }}>
-              Try Again
-            </button>
+            <div>{errorMsg}</div>
+            <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', marginTop: '10px' }}>
+              <button type="button" onClick={resolveAndLoad} style={{ padding: '5px 12px', fontWeight: 800, borderRadius: '6px', border: '1px solid #991b1b', background: '#fff', color: '#991b1b', cursor: 'pointer' }}>
+                Try Again
+              </button>
+              {sku && (
+                <Link to={`/product/${encodeURIComponent(sku)}`} style={{ padding: '5px 12px', fontWeight: 800, borderRadius: '6px', border: '1px solid #151515', background: '#fff', color: '#151515', textDecoration: 'none' }}>
+                  View Product Listing
+                </Link>
+              )}
+              <Link to="/explore" style={{ padding: '5px 12px', fontWeight: 800, borderRadius: '6px', border: '1px solid #151515', background: '#fff', color: '#151515', textDecoration: 'none' }}>
+                Browse Storefront
+              </Link>
+              <Link to="/seller/studio" style={{ padding: '5px 12px', fontWeight: 800, borderRadius: '6px', border: '1px solid #151515', background: '#D8FF3F', color: '#151515', textDecoration: 'none' }}>
+                Open Seller Studio
+              </Link>
+            </div>
           </div>
         )}
 
@@ -684,6 +919,97 @@ export default function ExperimentalTryOnPage() {
 
           {/* Shopper Fit & Purchase Controls */}
           <div style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
+            {/* Published Garment Selector */}
+            {(catalogOptions.length > 0 || sku) && (
+              <div style={{ background: '#fff', border: '2px solid #151515', borderRadius: '14px', padding: '14px 16px' }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '6px' }}>
+                  <label htmlFor="tryon-garment-select" style={{ fontSize: '12px', fontWeight: 800, textTransform: 'uppercase' }}>
+                    Selected 3D Garment
+                  </label>
+                  {garmentMeta?.revision != null && (
+                    <span style={{ fontSize: '11px', fontWeight: 800, color: '#64748b' }}>
+                      rev{garmentMeta.revision}
+                    </span>
+                  )}
+                </div>
+                <select
+                  id="tryon-garment-select"
+                  data-testid="tryon-garment-select"
+                  value={sku}
+                  onChange={(e) => {
+                    const nextSku = e.target.value;
+                    const chosen = catalogOptions.find((p) => p.sku === nextSku);
+                    setSearchParams((prev) => {
+                      const next = new URLSearchParams(prev);
+                      next.set('sku', nextSku);
+                      if (chosen?.published_revision != null) {
+                        next.set('revision', String(chosen.published_revision));
+                      } else {
+                        next.delete('revision');
+                      }
+                      const firstColor = Array.isArray(chosen?.colors) ? chosen.colors[0] : '';
+                      if (firstColor) next.set('color', firstColor);
+                      else next.delete('color');
+                      return next;
+                    });
+                  }}
+                  style={{ width: '100%', padding: '9px 10px', borderRadius: '8px', border: '2px solid #151515', fontWeight: 700, fontSize: '13px', background: '#FFF8F1' }}
+                >
+                  {sku && !catalogOptions.some((p) => p.sku === sku) && (
+                    <option value={sku}>
+                      {sku} — {garmentMeta?.name || catalogProduct?.name || 'Selected Item'}
+                    </option>
+                  )}
+                  {catalogOptions.map((p) => (
+                    <option key={p.sku} value={p.sku}>
+                      {p.sku} — {p.name}
+                    </option>
+                  ))}
+                </select>
+
+                {garmentMeta?.texture_provenance && (
+                  <div
+                    data-testid="tryon-appearance-disclosure"
+                    style={{
+                      marginTop: '8px',
+                      padding: '8px 10px',
+                      borderRadius: '8px',
+                      background: '#f8fafc',
+                      border: '1px solid #cbd5e1',
+                      fontSize: '11.5px',
+                      color: '#334155',
+                      lineHeight: 1.45,
+                    }}
+                  >
+                    <div>
+                      <strong>3D Shape:</strong> Parametric boxy tee pattern &amp; garment measurements (photos do not reconstruct 3D shape).
+                    </div>
+                    {garmentMeta.texture_provenance.panel_provenance ? (
+                      <div style={{ marginTop: '2px' }}>
+                        <strong>Panel Appearance:</strong>{' '}
+                        {(() => {
+                          const pp = garmentMeta.texture_provenance?.panel_provenance || {};
+                          const fMode = pp['PANEL-FRONT-TORSO']?.mapping_mode;
+                          const bMode = pp['PANEL-BACK-TORSO']?.mapping_mode;
+                          const mapped: string[] = [];
+                          if (fMode === 'direct_photo_projection') mapped.push('front torso photo');
+                          if (bMode === 'direct_photo_projection') mapped.push('back torso photo');
+                          const torsoText = mapped.length
+                            ? `Projected ${mapped.join(' & ')}`
+                            : 'Color/fabric swatch approximation';
+                          return `${torsoText}; sleeves, pocket, collar, and hem use matching swatch fallbacks (side views not mapped).`;
+                        })()}
+                      </div>
+                    ) : (
+                      garmentMeta.texture_provenance.texture_disclaimer && (
+                        <div style={{ marginTop: '2px' }}>{garmentMeta.texture_provenance.texture_disclaimer}</div>
+                      )
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
+
             {/* Size Recommendation & Fit Card */}
             <div data-testid="fit-summary-card" style={{ background: '#fff', border: '2px solid #151515', borderRadius: '14px', padding: '16px' }}>
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', marginBottom: '8px' }}>
@@ -757,7 +1083,7 @@ export default function ExperimentalTryOnPage() {
               </select>
               <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '12px', color: '#475569', marginTop: '8px' }}>
                 <span>Your chest: <strong>{Math.round(activeAvatar.chestCm)} cm</strong></span>
-                <span>Garment chest ({selectedSize}): <strong>{fitGuidance.selectedDims.chest} cm</strong></span>
+                <span>Garment chest ({selectedSize}): <strong>{fitGuidance.selectedDims?.chest != null ? `${fitGuidance.selectedDims.chest} cm` : 'N/A'}</strong></span>
               </div>
             </div>
 
