@@ -400,7 +400,7 @@ export default function ExperimentalTryOnPage() {
     const width = container.clientWidth || 760;
     const height = 560;
     const camera = new THREE.PerspectiveCamera(42, width / height, 0.05, 50);
-    camera.position.set(0, 1.15, 2.05);
+    camera.position.set(0, 1.18, 2.6);
     cameraRef.current = camera;
 
     const renderer = new THREE.WebGLRenderer({ antialias: true });
@@ -411,7 +411,7 @@ export default function ExperimentalTryOnPage() {
     container.appendChild(renderer.domElement);
 
     const controls = new OrbitControls(camera, renderer.domElement);
-    controls.target.set(0, 1.05, 0);
+    controls.target.set(0, 1.12, 0);
     controls.update();
     controlsRef.current = controls;
 
@@ -641,8 +641,8 @@ export default function ExperimentalTryOnPage() {
 
   const handleResetCamera = () => {
     if (cameraRef.current && controlsRef.current) {
-      cameraRef.current.position.set(0, 1.15, 2.05);
-      controlsRef.current.target.set(0, 1.05, 0);
+      cameraRef.current.position.set(0, 1.18, 2.6);
+      controlsRef.current.target.set(0, 1.12, 0);
       controlsRef.current.update();
     }
   };

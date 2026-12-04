@@ -114,6 +114,8 @@ export interface PoseRigScratch {
   tmpUpperCurrQ: THREE.Quaternion;
   tmpDeltaQ: THREE.Quaternion;
   tmpAxis: THREE.Vector3;
+  tmpVecA: THREE.Vector3;
+  tmpVecB: THREE.Vector3;
 }
 
 export function createPoseRigScratch(): PoseRigScratch {
@@ -125,6 +127,8 @@ export function createPoseRigScratch(): PoseRigScratch {
     tmpUpperCurrQ: new THREE.Quaternion(),
     tmpDeltaQ: new THREE.Quaternion(),
     tmpAxis: new THREE.Vector3(),
+    tmpVecA: new THREE.Vector3(),
+    tmpVecB: new THREE.Vector3(),
   };
 }
 
@@ -159,7 +163,8 @@ function rotateBoneAroundWorldAxis(
 /**
  * Shared upper-body articulation helper used identically by main-thread
  * visual skeletons and the XPBD cloth worker so limbs & garment never diverge.
- * Computes anatomically aligned elbow hinge axes rotated by the posed humerus.
+ * Splits coronal elevation cleanly across clavicle -> shoulder01 -> upperarm01
+ * without double-counting, and computes true anatomical elbow flexion axes.
  */
 export function applyArticulatedPoseToRig(
   bones: Map<string, THREE.Bone>,
@@ -180,35 +185,105 @@ export function applyArticulatedPoseToRig(
     rotateBoneAroundWorldAxis(b, rq, _sharedAxisY, tPer, true, scratch);
   }
 
-  rotateBoneAroundWorldAxis(bones.get('clavicle.L'), restQuats.get('clavicle.L'), _sharedAxisZ, pose.clavicleLift, false, scratch);
-  rotateBoneAroundWorldAxis(bones.get('clavicle.R'), restQuats.get('clavicle.R'), _sharedAxisZ, -pose.clavicleLift, false, scratch);
+  // Per-side clavicle lift: clamp to each arm's elevation so asymmetric raises don't shrug the idle side
+  const clavReq = Math.max(0, pose.clavicleLift);
+  const bilateralIdle = pose.shoulderElevL < 1 && pose.shoulderElevR < 1;
+  const clavL = bilateralIdle ? clavReq : Math.min(pose.shoulderElevL, clavReq * Math.min(1, pose.shoulderElevL / 15));
+  const clavR = bilateralIdle ? clavReq : Math.min(pose.shoulderElevR, clavReq * Math.min(1, pose.shoulderElevR / 15));
 
+  rotateBoneAroundWorldAxis(bones.get('clavicle.L'), restQuats.get('clavicle.L'), _sharedAxisZ, clavL, false, scratch);
+  rotateBoneAroundWorldAxis(bones.get('clavicle.R'), restQuats.get('clavicle.R'), _sharedAxisZ, -clavR, false, scratch);
+
+  // Split remaining glenohumeral elevation smoothly across deltoid (shoulder01) and humerus (upperarm01)
+  // so clavicle + shoulder01 + upperarm01 sum cleanly to pose.shoulderElevL/R without deltoid pinching.
+  const bShL = bones.get('shoulder01.L');
+  const rqShL = restQuats.get('shoulder01.L');
+  const remElevL = Math.max(0, pose.shoulderElevL - clavL);
+  const deltoidElevL = bShL && rqShL ? remElevL * 0.22 : 0;
+  const humElevL = remElevL - deltoidElevL;
+  const deltoidFwdL = bShL && rqShL ? pose.armForwardL * 0.15 : 0;
+  const humFwdL = pose.armForwardL - deltoidFwdL;
+
+  if (bShL && rqShL) {
+    rotateBoneAroundWorldAxis(bShL, rqShL, _sharedAxisZ, deltoidElevL, false, scratch);
+    rotateBoneAroundWorldAxis(bShL, rqShL, _sharedAxisX, -deltoidFwdL, true, scratch);
+  }
   const bUpL = bones.get('upperarm01.L');
   const rqUpL = restQuats.get('upperarm01.L');
-  rotateBoneAroundWorldAxis(bUpL, rqUpL, _sharedAxisZ, pose.shoulderElevL, false, scratch);
-  rotateBoneAroundWorldAxis(bUpL, rqUpL, _sharedAxisX, -pose.armForwardL, true, scratch);
+  rotateBoneAroundWorldAxis(bUpL, rqUpL, _sharedAxisZ, humElevL, false, scratch);
+  rotateBoneAroundWorldAxis(bUpL, rqUpL, _sharedAxisX, -humFwdL, true, scratch);
 
+  const bShR = bones.get('shoulder01.R');
+  const rqShR = restQuats.get('shoulder01.R');
+  const remElevR = Math.max(0, pose.shoulderElevR - clavR);
+  const deltoidElevR = bShR && rqShR ? remElevR * 0.22 : 0;
+  const humElevR = remElevR - deltoidElevR;
+  const deltoidFwdR = bShR && rqShR ? pose.armForwardR * 0.15 : 0;
+  const humFwdR = pose.armForwardR - deltoidFwdR;
+
+  if (bShR && rqShR) {
+    rotateBoneAroundWorldAxis(bShR, rqShR, _sharedAxisZ, -deltoidElevR, false, scratch);
+    rotateBoneAroundWorldAxis(bShR, rqShR, _sharedAxisX, -deltoidFwdR, true, scratch);
+  }
   const bUpR = bones.get('upperarm01.R');
   const rqUpR = restQuats.get('upperarm01.R');
-  rotateBoneAroundWorldAxis(bUpR, rqUpR, _sharedAxisZ, -pose.shoulderElevR, false, scratch);
-  rotateBoneAroundWorldAxis(bUpR, rqUpR, _sharedAxisX, -pose.armForwardR, true, scratch);
+  rotateBoneAroundWorldAxis(bUpR, rqUpR, _sharedAxisZ, -humElevR, false, scratch);
+  rotateBoneAroundWorldAxis(bUpR, rqUpR, _sharedAxisX, -humFwdR, true, scratch);
 
-  // Rotate anatomical elbow flexion hinge axis with the posed humerus
-  scratch.tmpAxis.copy(_sharedAxisX);
-  if (bUpL && restUpperWorldQuats.L) {
-    bUpL.getWorldQuaternion(scratch.tmpUpperCurrQ);
-    scratch.tmpDeltaQ.copy(restUpperWorldQuats.L).invert().premultiply(scratch.tmpUpperCurrQ);
-    scratch.tmpAxis.applyQuaternion(scratch.tmpDeltaQ).normalize();
-  }
-  rotateBoneAroundWorldAxis(bones.get('lowerarm01.L'), restQuats.get('lowerarm01.L'), scratch.tmpAxis, -pose.elbowFlexL, false, scratch);
+  // Rotate forearm along true anatomical elbow hinge axis (humerus x anterior +Z),
+  // with gentle extension assist on high-elevation Anny A-pose arms (whose rest elbow has ~43° forward bend).
+  const applyElbow = (
+    sideKey: 'L' | 'R',
+    bUp: THREE.Bone | undefined,
+    restWorldQ: THREE.Quaternion | undefined,
+    elbowFlex: number,
+    shoulderElev: number
+  ) => {
+    const bLow = bones.get(`lowerarm01.${sideKey}`);
+    const rqLow = restQuats.get(`lowerarm01.${sideKey}`);
+    if (!bLow || !rqLow) return;
 
-  scratch.tmpAxis.copy(_sharedAxisX);
-  if (bUpR && restUpperWorldQuats.R) {
-    bUpR.getWorldQuaternion(scratch.tmpUpperCurrQ);
-    scratch.tmpDeltaQ.copy(restUpperWorldQuats.R).invert().premultiply(scratch.tmpUpperCurrQ);
-    scratch.tmpAxis.applyQuaternion(scratch.tmpDeltaQ).normalize();
-  }
-  rotateBoneAroundWorldAxis(bones.get('lowerarm01.R'), restQuats.get('lowerarm01.R'), scratch.tmpAxis, -pose.elbowFlexR, false, scratch);
+    const bWrist = bones.get(`wrist.${sideKey}`);
+    let restForwardHook = false;
+    if (bUp && bLow && bWrist) {
+      bUp.getWorldPosition(scratch.tmpVecA);
+      bLow.getWorldPosition(scratch.tmpVecB);
+      scratch.tmpVecB.sub(scratch.tmpVecA);
+      if (scratch.tmpVecB.lengthSq() > 1e-6) {
+        scratch.tmpVecB.normalize();
+        // Hinge axis = normalize(posedHumerus x +Z) bends both L and R forearms forward/up toward shoulder
+        scratch.tmpAxis.crossVectors(scratch.tmpVecB, _sharedAxisZ);
+        if (scratch.tmpAxis.lengthSq() > 1e-5) {
+          scratch.tmpAxis.normalize();
+        } else {
+          scratch.tmpAxis.copy(_sharedAxisX);
+        }
+        // Detect pre-bent Anny forearm in rest (+Z component along lowerarm->wrist)
+        bLow.getWorldPosition(scratch.tmpVecA);
+        bWrist.getWorldPosition(scratch.tmpVecB);
+        if (scratch.tmpVecB.z - scratch.tmpVecA.z > 0.06) {
+          restForwardHook = true;
+        }
+      } else {
+        scratch.tmpAxis.copy(_sharedAxisX);
+      }
+    } else {
+      scratch.tmpAxis.copy(_sharedAxisX);
+      if (bUp && restWorldQ) {
+        bUp.getWorldQuaternion(scratch.tmpUpperCurrQ);
+        scratch.tmpDeltaQ.copy(restWorldQ).invert().premultiply(scratch.tmpUpperCurrQ);
+        scratch.tmpAxis.applyQuaternion(scratch.tmpDeltaQ).normalize();
+      }
+    }
+
+    const extAssist = restForwardHook && elbowFlex === 0 && shoulderElev > 5 ? -Math.min(18, shoulderElev * 0.22) : 0;
+    const totalFlex = elbowFlex + extAssist;
+    const sign = bUp && bWrist ? 1 : -1;
+    rotateBoneAroundWorldAxis(bLow, rqLow, scratch.tmpAxis, sign * totalFlex, false, scratch);
+  };
+
+  applyElbow('L', bUpL, restUpperWorldQuats.L, pose.elbowFlexL, pose.shoulderElevL);
+  applyElbow('R', bUpR, restUpperWorldQuats.R, pose.elbowFlexR, pose.shoulderElevR);
 
   const foreL = bones.get('lowerarm02.L');
   const restForeL = restQuats.get('lowerarm02.L');
@@ -249,15 +324,21 @@ export class WeldedClothSolver {
   // Reference world-matrix inverses for delta-transform garment following
   private restSpine01Inv = new THREE.Matrix4();
   private restSpine03Inv = new THREE.Matrix4();
+  private restShoulderLInv = new THREE.Matrix4();
+  private restShoulderRInv = new THREE.Matrix4();
   private restUpperLInv = new THREE.Matrix4();
   private restUpperRInv = new THREE.Matrix4();
   private hasSpine01Rest = false;
   private hasSpine03Rest = false;
+  private hasShoulderLRest = false;
+  private hasShoulderRRest = false;
   private hasUpperLRest = false;
   private hasUpperRRest = false;
 
   private deltaTorsoUpper = new THREE.Matrix4();
   private deltaTorsoLower = new THREE.Matrix4();
+  private deltaShoulderL = new THREE.Matrix4();
+  private deltaShoulderR = new THREE.Matrix4();
   private deltaArmL = new THREE.Matrix4();
   private deltaArmR = new THREE.Matrix4();
 
@@ -279,6 +360,7 @@ export class WeldedClothSolver {
   private isCollar!: Uint8Array;
   private sleeveSide!: Int8Array; // +1 = left (+X), -1 = right (-X), 0 = torso/collar/hem
   private sleeveBlend!: Float32Array;
+  private sleeveArmRatio!: Float32Array; // 0 = shoulder01 cushion, 1 = upperarm01 cuff
 
   // Flat typed-array constraint storage for zero-GC XPBD
   private conCount = 0;
@@ -402,6 +484,16 @@ export class WeldedClothSolver {
         this.restSpine03Inv.copy(bSpine03.matrixWorld).invert();
         this.hasSpine03Rest = true;
       }
+      const bShL = this.bones.get('shoulder01.L');
+      if (bShL) {
+        this.restShoulderLInv.copy(bShL.matrixWorld).invert();
+        this.hasShoulderLRest = true;
+      }
+      const bShR = this.bones.get('shoulder01.R');
+      if (bShR) {
+        this.restShoulderRInv.copy(bShR.matrixWorld).invert();
+        this.hasShoulderRRest = true;
+      }
       const bUpL = this.bones.get('upperarm01.L');
       if (bUpL) {
         this.restUpperLInv.copy(bUpL.matrixWorld).invert();
@@ -433,6 +525,7 @@ export class WeldedClothSolver {
     const tempCoords: number[] = [];
     const tempSides: number[] = [];
     const tempBlends: number[] = [];
+    const tempArmRatios: number[] = [];
     const tempInvMass: number[] = [];
     const tempCollar: number[] = [];
     const tempPocketVerts: number[] = [];
@@ -486,7 +579,35 @@ export class WeldedClothSolver {
         const y = posAttr.getY(i);
         const z = posAttr.getZ(i);
         const relX = x - gCenterX;
+        const absRelX = Math.abs(relX);
         const k = quantKey(x, y, z);
+
+        let side = 0;
+        let blend = 0.0;
+        let armRatio = 0.0;
+        if (isSleeveL) {
+          side = 1;
+          blend = Math.min(0.95, Math.max(0.42, (relX - shoulderAnchorX * 0.88) / sleeveBlendWidth));
+          armRatio = Math.min(1.0, Math.max(0.42, (relX - shoulderAnchorX * 0.95) / sleeveBlendWidth));
+        } else if (isSleeveR) {
+          side = -1;
+          blend = Math.min(0.95, Math.max(0.42, (-relX - shoulderAnchorX * 0.88) / sleeveBlendWidth));
+          armRatio = Math.min(1.0, Math.max(0.42, (-relX - shoulderAnchorX * 0.95) / sleeveBlendWidth));
+        } else if (!isExcludedTorsoPanel && y >= shoulderCapY) {
+          if (absRelX > shoulderAnchorX * 0.92) {
+            side = relX > 0 ? 1 : -1;
+            blend = Math.min(0.45, Math.max(0.0, (absRelX - shoulderAnchorX * 0.92) / sleeveBlendWidth));
+            armRatio = 0.0; // Torso shoulder cap follows shoulder01 deltoid cushion smoothly
+          }
+        } else if (!isExcludedTorsoPanel && !mesh.name.includes('PANEL-') && y >= underarmY) {
+          // Single-mesh fallback (e.g. legacy TSH-WW-CREW-001): tag only above underarm seam
+          if (absRelX > shoulderAnchorX + 0.02) {
+            side = relX > 0 ? 1 : -1;
+            blend = Math.min(0.95, Math.max(0.0, (absRelX - shoulderAnchorX) / sleeveBlendWidth));
+            armRatio = Math.min(1.0, Math.max(0.25, (absRelX - shoulderAnchorX) / sleeveBlendWidth));
+          }
+        }
+
         let pIdx = spatialMap.get(k);
         if (pIdx === undefined) {
           pIdx = tempCoords.length / 3;
@@ -497,40 +618,21 @@ export class WeldedClothSolver {
           tempInvMass.push(isCollarMesh ? 0.25 : 1.0);
           tempCollar.push(isCollarMesh ? 1 : 0);
 
-          let side = 0;
-          let blend = 0.0;
-          if (isSleeveL) {
-            side = 1;
-            blend = Math.min(1.0, Math.max(0.22, (relX - shoulderAnchorX) / sleeveBlendWidth));
-          } else if (isSleeveR) {
-            side = -1;
-            blend = Math.min(1.0, Math.max(0.22, (-relX - shoulderAnchorX) / sleeveBlendWidth));
-          } else if (!isExcludedTorsoPanel && y >= shoulderCapY) {
-            if (relX > shoulderAnchorX + 0.025) {
-              side = 1;
-              blend = Math.min(0.45, Math.max(0.0, (relX - shoulderAnchorX) / sleeveBlendWidth));
-            } else if (relX < -(shoulderAnchorX + 0.025)) {
-              side = -1;
-              blend = Math.min(0.45, Math.max(0.0, (-relX - shoulderAnchorX) / sleeveBlendWidth));
-            }
-          } else if (!isExcludedTorsoPanel && !mesh.name.includes('PANEL-') && y >= underarmY) {
-            // Single-mesh fallback (e.g. legacy TSH-WW-CREW-001): tag only above underarm seam
-            if (relX > shoulderAnchorX + 0.025) {
-              side = 1;
-              blend = Math.min(1.0, Math.max(0.0, (relX - shoulderAnchorX) / sleeveBlendWidth));
-            } else if (relX < -(shoulderAnchorX + 0.025)) {
-              side = -1;
-              blend = Math.min(1.0, Math.max(0.0, (-relX - shoulderAnchorX) / sleeveBlendWidth));
-            }
-          }
           tempSides.push(side);
           tempBlends.push(blend);
+          tempArmRatios.push(armRatio);
           if (isPocketMesh) tempPocketVerts.push(pIdx);
           if (isFrontTorsoMesh) tempFrontTorsoVerts.push(pIdx);
         } else {
           if (isCollarMesh) {
             tempInvMass[pIdx] = 0.25;
             tempCollar[pIdx] = 1;
+          }
+          // Preserve sleeve/armhole attachment on welded seam particles regardless of panel traversal order
+          if ((isSleeveL || isSleeveR || blend > tempBlends[pIdx]) && side !== 0) {
+            tempSides[pIdx] = side;
+            tempBlends[pIdx] = Math.max(tempBlends[pIdx], blend);
+            tempArmRatios[pIdx] = Math.max(tempArmRatios[pIdx], armRatio);
           }
         }
         vToP[i] = pIdx;
@@ -583,6 +685,7 @@ export class WeldedClothSolver {
     this.isCollar = new Uint8Array(tempCollar);
     this.sleeveSide = new Int8Array(tempSides);
     this.sleeveBlend = new Float32Array(tempBlends);
+    this.sleeveArmRatio = new Float32Array(tempArmRatios);
 
     // Build structural (warp/weft/shear) & 2-hop bending constraints
     const edgeToOpp = new Map<string, number[]>();
@@ -790,6 +893,18 @@ export class WeldedClothSolver {
     } else {
       this.deltaArmR.identity();
     }
+    const bShL = this.bones.get('shoulder01.L');
+    if (bShL && this.hasShoulderLRest) {
+      this.deltaShoulderL.multiplyMatrices(bShL.matrixWorld, this.restShoulderLInv);
+    } else {
+      this.deltaShoulderL.copy(this.deltaArmL);
+    }
+    const bShR = this.bones.get('shoulder01.R');
+    if (bShR && this.hasShoulderRRest) {
+      this.deltaShoulderR.multiplyMatrices(bShR.matrixWorld, this.restShoulderRInv);
+    } else {
+      this.deltaShoulderR.copy(this.deltaArmR);
+    }
   }
 
   public step(dtSec: number): void {
@@ -825,10 +940,12 @@ export class WeldedClothSolver {
     const alphaShear = this.fabric.shearCompliance * invDt2;
     const alphaBend = this.fabric.bendCompliance * invDt2;
     const gravY = -1.25 * this.fabric.gravityScale * subDt * subDt;
-    const thicknessM = Math.max(0.003, (this.fabric.thicknessMm + 2.2) / 1000.0);
+    const thicknessM = Math.max(0.0046, (this.fabric.thicknessMm + 3.5) / 1000.0);
 
     const duE = this.deltaTorsoUpper.elements;
     const dloE = this.deltaTorsoLower.elements;
+    const dslE = this.deltaShoulderL.elements;
+    const dsrE = this.deltaShoulderR.elements;
     const dlE = this.deltaArmL.elements;
     const drE = this.deltaArmR.elements;
 
@@ -921,18 +1038,29 @@ export class WeldedClothSolver {
 
         const side = this.sleeveSide[i];
         const blend = this.sleeveBlend[i];
+        const armRatio = this.sleeveArmRatio ? this.sleeveArmRatio[i] : 1.0;
 
         if (side !== 0 && blend > 0.05) {
+          const dsE = side > 0 ? dslE : dsrE;
           const daE = side > 0 ? dlE : drE;
+          const txS = dsE[0] * rx + dsE[4] * ry + dsE[8] * rz + dsE[12];
+          const tyS = dsE[1] * rx + dsE[5] * ry + dsE[9] * rz + dsE[13];
+          const tzS = dsE[2] * rx + dsE[6] * ry + dsE[10] * rz + dsE[14];
+
           const txA = daE[0] * rx + daE[4] * ry + daE[8] * rz + daE[12];
           const tyA = daE[1] * rx + daE[5] * ry + daE[9] * rz + daE[13];
           const tzA = daE[2] * rx + daE[6] * ry + daE[10] * rz + daE[14];
 
-          const targetX = txT + (txA - txT) * blend;
-          const targetY = tyT + (tyA - tyT) * blend;
-          const targetZ = tzT + (tzA - tzT) * blend;
+          const txG = txS + (txA - txS) * armRatio;
+          const tyG = tyS + (tyA - tyS) * armRatio;
+          const tzG = tzS + (tzA - tzS) * armRatio;
 
-          const pull = (0.04 + this.fabric.recoveryStiffness * 0.18) * blend;
+          const targetX = txT + (txG - txT) * blend;
+          const targetY = tyT + (tyG - tyT) * blend;
+          const targetZ = tzT + (tzG - tzT) * blend;
+
+          // Gentle elastic arm guidance so XPBD constraints preserve sleeve shape and prevent shoulder horns
+          const pull = (0.025 + this.fabric.recoveryStiffness * 0.065) * blend;
           nx += (targetX - nx) * pull;
           ny += (targetY - ny) * pull;
           nz += (targetZ - nz) * pull;
@@ -973,17 +1101,16 @@ export class WeldedClothSolver {
       solveConstraintsPass();
       solveConstraintsPass();
       if (s === substeps - 1) {
-        // Gentle safety skin check + final constraint relaxation so deep pockets stay outside skin and smooth
+        // Final clean skin-surface projection after last constraint pass so deltoid/arms stay strictly covered
         this.collider.resolveCollisions(
           this.pos,
           this.invMass,
           this.particleCount,
-          thicknessM * 0.65,
+          thicknessM * 0.92,
           true,
           undefined,
-          0.55
+          0.95
         );
-        solveConstraintsPass();
       }
     }
 
