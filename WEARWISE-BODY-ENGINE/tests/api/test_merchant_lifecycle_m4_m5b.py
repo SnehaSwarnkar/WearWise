@@ -837,3 +837,125 @@ def test_image_to_3d_provider_seam_fail_closed_and_mock_lifecycle(monkeypatch, t
     assert corrupt_res.json()["error"]["code"] == "IMAGE_TO_3D_INPUT_ERROR"
     assert "left_side" in corrupt_res.json()["error"]["message"]
     assert len(seen_requests) == calls_before
+
+
+def test_shopper_blocks_coral_pink_fallback_on_unusable_photos_and_unsupported_categories(monkeypatch, tmp_path: Path):
+    """
+    Uploaded multi-angle photos whose texture cannot be isolated or non-tee categories must disable 3D
+    instead of silently falling back to a Coral Pink swatch or fake crewneck tee GLB.
+    """
+    import hashlib
+    import app.api.v1.merchant_garments as mg_mod
+    import app.services.garment_platform.lifecycle_store as ls_mod
+    import app.services.garment_platform.pattern_engine as pe_mod
+
+    store, ensure_idx, find_doc, find_docs, upsert_doc, update_doc, get_comm_col = _make_inmemory_mongo_store()
+    for target_mod in (mg_mod, ls_mod):
+        monkeypatch.setattr(target_mod, "ensure_garment_indexes", ensure_idx)
+        monkeypatch.setattr(target_mod.mongo, "find_document", find_doc)
+        monkeypatch.setattr(target_mod.mongo, "find_documents", find_docs)
+        monkeypatch.setattr(target_mod.mongo, "upsert_document", upsert_doc)
+        monkeypatch.setattr(target_mod.mongo, "update_document", update_doc)
+        monkeypatch.setattr(target_mod.mongo, "get_commerce_collection", get_comm_col)
+
+    priv_root = tmp_path / "merchant_private"
+    pub_root = tmp_path / "published_catalog"
+    priv_root.mkdir()
+    pub_root.mkdir()
+    monkeypatch.setattr(ls_mod, "PRIVATE_STORAGE_ROOT", priv_root)
+    monkeypatch.setattr(ls_mod, "PUBLISHED_CATALOG_ROOT", pub_root)
+    monkeypatch.setattr(mg_mod, "PUBLISHED_CATALOG_ROOT", pub_root)
+
+    # 1. Non-tee category (Jackets) cannot build parametric T-shirt GLBs in /generate
+    hdr_a = {"X-Brand-Id": BRAND_A}
+    jkt_gid = "garment-jacket-001"
+    upsert_doc(
+        mg_mod.COLL_GARMENTS,
+        {"id": jkt_gid},
+        {
+            "id": jkt_gid,
+            "brand_id": BRAND_A,
+            "sku": "JKT-NO-TEE-001",
+            "name": "Denim Workwear Jacket",
+            "category": "Jackets",
+            "color_variant": "Indigo",
+            "available_sizes": ["M"],
+            "try_on_mode": "IMAGE_AND_THREE_D",
+            "status": "draft",
+            "revision": 0,
+            "images_meta": [],
+            "pattern": {"pattern_mode": "parametric", "construction_type": "boxy_drop_shoulder"},
+            "measurements": {"M": dict(pe_mod.STANDARD_BOXY_CREW_MEASUREMENTS["M"])},
+            "fabric_properties": dict(mg_mod.FABRIC_PRESETS[0]),
+            "is_deleted": False,
+        },
+    )
+    gen_jkt = client.post(f"/api/v1/merchant/garments/{jkt_gid}/generate", headers=hdr_a)
+    assert gen_jkt.status_code == 400
+    assert "Jackets" in gen_jkt.json()["error"]["message"]
+
+    # 2. Published garment whose uploaded photos fell back to color_variant_procedural_swatch disables /shopper-asset
+    pub_sku = "TSH-UNUSABLE-PHOTO-01"
+    pub_gid = "garment-unusable-photo-01"
+    raw_glb = _build_single_shell_reconstructed_glb(tmp_path, "M")
+    glb_sha = hashlib.sha256(raw_glb).hexdigest()
+    glb_path = pub_root / pub_sku / "rev_1" / f"{pub_sku}_M_rev1.glb"
+    glb_path.parent.mkdir(parents=True, exist_ok=True)
+    glb_path.write_bytes(raw_glb)
+
+    upsert_doc(
+        mg_mod.COLL_GARMENTS,
+        {"id": pub_gid},
+        {
+            "id": pub_gid,
+            "brand_id": BRAND_A,
+            "sku": pub_sku,
+            "name": "Unmapped Photo Tee",
+            "category": "T-Shirt",
+            "color_variant": "Coral Pink / White Trim",
+            "available_sizes": ["M"],
+            "try_on_mode": "IMAGE_AND_THREE_D",
+            "status": "published",
+            "revision": 1,
+            "active_revision": 1,
+            "published_revision": 1,
+            "images_meta": [{"id": "front-1", "viewpoint": "front", "role": "both"}],
+            "is_deleted": False,
+        },
+    )
+    upsert_doc(
+        ls_mod.COLL_REVISIONS,
+        {"garment_id": pub_gid, "revision": 1},
+        {
+            "garment_id": pub_gid,
+            "sku": pub_sku,
+            "revision": 1,
+            "status": "PUBLISHED",
+            "texture_provenance": {
+                "atlas_mode": "color_variant_procedural_swatch",
+                "geometry_reconstructed_from_photos": False,
+                "has_storefront_photos_uploaded": True,
+                "photo_texture_usable": False,
+            },
+            "size_variants": {"M": {"glb_file": f"{pub_sku}_M_rev1.glb", "sha256": glb_sha}},
+            "asset_checksums": {"M": glb_sha},
+            "qa_report": {"overall_status": "PASSED", "asset_sha256_map": {"M": glb_sha}},
+        },
+    )
+    upsert_doc(
+        mg_mod.COLL_ASSETS,
+        {"asset_id": f"ast-{pub_gid}-r1-M"},
+        {
+            "asset_id": f"ast-{pub_gid}-r1-M",
+            "garment_id": pub_gid,
+            "revision": 1,
+            "size": "M",
+            "glb_file": f"{pub_sku}_M_rev1.glb",
+            "sha256": glb_sha,
+            "storage_path": str(glb_path),
+        },
+    )
+    meta_blocked = client.get(f"/api/v1/merchant/garments/{pub_sku}/shopper-asset?size=M")
+    assert meta_blocked.status_code == 403
+    bin_blocked = client.get(f"/api/v1/merchant/garments/{pub_gid}/shopper-asset/M?revision=1")
+    assert bin_blocked.status_code == 403

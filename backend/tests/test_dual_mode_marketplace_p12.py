@@ -160,3 +160,29 @@ def test_real_customer_reviews_empty_state_and_submission():
         assert body["reviews"][0]["verified_purchase"] is False
     finally:
         db.delete_one("product_reviews", id=created_id)
+
+
+def test_3d_disabled_for_non_tee_categories_and_unmapped_photo_swatch_fallback():
+    non_tee_caps = products_router.build_try_on_capabilities(
+        "IMAGE_AND_THREE_D",
+        has_3d_assets=True,
+        has_photos=True,
+        category="Jackets",
+        texture_provenance={"atlas_mode": "disjoint_multiview_front_back_projection", "geometry_reconstructed_from_photos": False},
+    )
+    assert non_tee_caps["threeDTryOnEnabled"] is False
+    assert "Jackets" in (non_tee_caps["threeDDisabledReason"] or "")
+
+    unmapped_caps = products_router.build_try_on_capabilities(
+        "IMAGE_AND_THREE_D",
+        has_3d_assets=True,
+        has_photos=True,
+        category="Tops",
+        texture_provenance={
+            "atlas_mode": "color_variant_procedural_swatch",
+            "geometry_reconstructed_from_photos": False,
+            "has_storefront_photos_uploaded": True,
+        },
+    )
+    assert unmapped_caps["threeDTryOnEnabled"] is False
+    assert "uploaded product photos" in (unmapped_caps["threeDDisabledReason"] or "")

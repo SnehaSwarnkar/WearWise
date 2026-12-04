@@ -59,6 +59,16 @@ export async function createGarmentIdentity(payload) {
   return res.json();
 }
 
+export async function updateGarmentIdentity(garmentId, payload) {
+  const res = await merchantFetch(`${BASE_URL}/${garmentId}`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) throw new Error(await parseErrorMessage(res, 'Failed to update garment identity'));
+  return res.json();
+}
+
 export async function uploadViewpointImage(garmentId, viewpoint, file, role = 'both') {
   const formData = new FormData();
   formData.append('viewpoint', viewpoint);

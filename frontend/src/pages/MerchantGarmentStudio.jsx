@@ -1,11 +1,12 @@
 import React, { useState, useEffect } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { useNavigate, useSearchParams } from 'react-router-dom';
 import Header from './Header';
 import { AvatarViewer } from '../components/avatar/AvatarViewer';
 import {
   fetchMerchantGarments,
   fetchGarmentDetails,
   createGarmentIdentity,
+  updateGarmentIdentity,
   uploadViewpointImage,
   deleteGarmentImage,
   uploadCADPattern,
@@ -76,6 +77,8 @@ function isPersistedPristineSeed(g) {
 
 export default function MerchantGarmentStudio({ embedded = false } = {}) {
   const navigate = useNavigate();
+  const [searchParams] = useSearchParams();
+  const requestedGarmentParam = (searchParams.get('garmentId') || searchParams.get('sku') || '').trim();
 
   const [activeStep, setActiveStep] = useState(1);
   const [loading, setLoading] = useState(false);
@@ -289,8 +292,16 @@ export default function MerchantGarmentStudio({ embedded = false } = {}) {
       .then((garments) => {
         if (garments && garments.length > 0) {
           setGarmentsList(garments);
-          applyGarmentDoc(garments[0]);
-          refreshRevisions(garments[0].id);
+          const matched = requestedGarmentParam
+            ? garments.find(
+                (g) =>
+                  g.id === requestedGarmentParam ||
+                  String(g.sku || '').toUpperCase() === requestedGarmentParam.toUpperCase()
+              )
+            : null;
+          const initial = matched || garments[0];
+          applyGarmentDoc(initial);
+          refreshRevisions(initial.id);
         }
       })
       .catch((err) => console.warn('Could not load merchant garments:', err));
@@ -377,15 +388,33 @@ export default function MerchantGarmentStudio({ embedded = false } = {}) {
     }
   };
 
-  // Step 1: Save Identity
+  // Step 1: Save or Update Identity
   const handleSaveIdentity = async () => {
     setLoading(true);
     try {
-      const resp = await createGarmentIdentity(identity);
+      const currentSku = String(identity.sku || '').trim();
+      const loadedSku = String(garmentData?.sku || '').trim();
+      const isUpdatingExisting = Boolean(garmentId && loadedSku && currentSku.toUpperCase() === loadedSku.toUpperCase());
+      const resp = isUpdatingExisting
+        ? await updateGarmentIdentity(garmentId, {
+            name: identity.name,
+            category: identity.category,
+            subcategory: identity.subcategory,
+            description: identity.description,
+            color_variant: identity.color_variant,
+            price: identity.price,
+            available_sizes: identity.available_sizes,
+            try_on_mode: identity.try_on_mode,
+          })
+        : await createGarmentIdentity(identity);
       applyGarmentDoc(resp);
       setGarmentsList((prev) => [resp, ...prev.filter((x) => x.id !== resp.id)]);
       refreshRevisions(resp.id);
-      showFeedback('Step 1: Product identity and SKU created successfully.');
+      showFeedback(
+        isUpdatingExisting
+          ? 'Step 1: Product details updated cleanly.'
+          : 'Step 1: Product identity and SKU created successfully.'
+      );
       setActiveStep(2);
     } catch (err) {
       showFeedback(err.message, true);
@@ -1833,6 +1862,37 @@ export default function MerchantGarmentStudio({ embedded = false } = {}) {
                     This preview is outdated because product details changed. Create a new 3D preview before approving and publishing.
                   </div>
                 )}
+                {(() => {
+                  const tp = garmentData?.texture_provenance || qaReport?.texture_provenance;
+                  const unmappedPhotos =
+                    tp &&
+                    !tp.geometry_reconstructed_from_photos &&
+                    tp.atlas_mode === 'color_variant_procedural_swatch' &&
+                    tp.has_storefront_photos_uploaded;
+                  const unsupportedCat = new Set(['trousers', 'jeans', 'skirts', 'dresses', 'jackets']).has(
+                    String(identity?.category || '').trim().toLowerCase()
+                  );
+                  if (!unmappedPhotos && !unsupportedCat) return null;
+                  return (
+                    <div
+                      data-testid="seller-3d-disabled-notice"
+                      style={{
+                        marginBottom: '10px',
+                        padding: '10px 14px',
+                        borderRadius: '8px',
+                        background: '#fef2f2',
+                        border: '1px solid #ef4444',
+                        color: '#991b1b',
+                        fontSize: '12px',
+                        fontWeight: 600,
+                      }}
+                    >
+                      {unsupportedCat
+                        ? `Shopper 3D Try-On is disabled for '${identity.category}' because only T-shirt/top 3D geometry is currently supported. Use Image Try-On Only to publish your product photos.`
+                        : 'Shopper 3D Try-On will be disabled for this revision because the uploaded photos could not be cleanly mapped onto the 3D shirt model (shoppers will see your real product photos instead of a substitute 3D shirt).'}
+                    </div>
+                  );
+                })()}
                 {prototypeError && allowPrototypeCandidate && (
                   <div
                     data-testid="prototype-preview-error"

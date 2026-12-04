@@ -334,6 +334,20 @@ export default function SellerProductsPage({
                     <option value="THREE_D_ONLY">THREE_D_ONLY</option>
                     <option value="IMAGE_AND_THREE_D">IMAGE_AND_THREE_D</option>
                   </select>
+                  <Link
+                    to={`/seller/studio?sku=${encodeURIComponent(prod.sku)}`}
+                    style={{
+                      padding: '6px 10px',
+                      border: '1.5px solid #151515',
+                      background: '#8d6bff',
+                      color: '#ffffff',
+                      fontWeight: 800,
+                      fontSize: '12px',
+                      textDecoration: 'none',
+                    }}
+                  >
+                    Open in Studio →
+                  </Link>
                 </div>
               </div>
             ))

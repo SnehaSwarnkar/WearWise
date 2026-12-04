@@ -20,6 +20,8 @@ class Product(BaseModel):
     sku: Optional[str] = None
     published_revision: Optional[int] = None
     published_version: Optional[str] = None
+    published_at: Optional[str] = None
+    updated_at: Optional[str] = None
     available_sizes: Optional[list[str]] = None
     inventory_count: int = 25
     available: bool = True
@@ -28,6 +30,7 @@ class Product(BaseModel):
     measurement_chart: Optional[dict[str, Any]] = None
     material_profile: Optional[dict[str, Any]] = None
     storefront_images: Optional[list[dict[str, Any]]] = None
+    texture_provenance: Optional[dict[str, Any]] = None
     qa_summary: Optional[dict[str, Any]] = None
     try_on_mode: Optional[str] = "IMAGE_ONLY"
     tryOnCapabilities: Optional[dict[str, Any]] = None

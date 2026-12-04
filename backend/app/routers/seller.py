@@ -108,7 +108,13 @@ def _format_seller_product(doc: dict[str, Any]) -> dict[str, Any]:
     has_photos = bool(images_meta) or any(
         isinstance(im, str) and im for k, im in (doc.get("images") or {}).items() if k in ("front", "back", "left_side")
     )
-    caps = build_try_on_capabilities(doc.get("try_on_mode"), has_3d_assets=has_3d, has_photos=has_photos)
+    caps = build_try_on_capabilities(
+        doc.get("try_on_mode"),
+        has_3d_assets=has_3d,
+        has_photos=has_photos,
+        category=doc.get("category"),
+        texture_provenance=doc.get("texture_provenance"),
+    )
     colors = doc.get("color_variants") or ([doc["color_variant"]] if doc.get("color_variant") else ["#151515"])
     return {
         "id": doc.get("id"),

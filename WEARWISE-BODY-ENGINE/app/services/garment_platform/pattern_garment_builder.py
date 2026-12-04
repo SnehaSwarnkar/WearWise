@@ -1715,7 +1715,7 @@ class PatternGarmentBuilder:
         """Sample dominant foreground RGB from an auxiliary storefront view (trim/close-up) safely."""
         img = Image.open(image_path).convert("RGB")
         W, H = img.size
-        if min(W, H) < 64:
+        if min(W, H) < 16:
             return None
         arr = np.asarray(img, dtype=np.uint8)
         cw = max(6, int(W * 0.06))
@@ -1935,8 +1935,14 @@ class PatternGarmentBuilder:
         elif back_ok:
             primary_rgb = back_res["fg_rgb"]
             storefront_swatch_seed_vp = "back"
+        elif front_res and front_res.get("fg_rgb") is not None:
+            primary_rgb = front_res["fg_rgb"]
+            storefront_swatch_seed_vp = "front"
+        elif back_res and back_res.get("fg_rgb") is not None:
+            primary_rgb = back_res["fg_rgb"]
+            storefront_swatch_seed_vp = "back"
         else:
-            for aux_vp in ("close_up", "collar", "cuff", "left_side", "right_side"):
+            for aux_vp in ("front", "back", "close_up", "collar", "cuff", "left_side", "right_side"):
                 aux_rec = storefront_by_view.get(aux_vp)
                 if aux_rec:
                     aux_rgb = cls._sample_clean_storefront_swatch(aux_rec["local_path"])
@@ -2178,6 +2184,8 @@ class PatternGarmentBuilder:
             "geometry_reconstructed_from_photos": False,
             "graphics_and_layout_reconstructed": bool(front_ok or back_ok),
             "uv_layout_shared_torso_sleeves": False,
+            "has_storefront_photos_uploaded": len(storefront_by_view) > 0,
+            "photo_texture_usable": bool(front_ok or back_ok or storefront_swatch_seed_vp is not None),
             "texture_disclaimer": disclaimer,
             "source_images_used": source_images_used,
             "unused_storefront_views": unused_storefront_views,

@@ -47,6 +47,43 @@ COLL_AUDIT_EVENTS = "garment_audit_events"
 COLL_COMMERCE_PUBLICATIONS = "catalog_publications"
 
 VALID_TRY_ON_MODES = {"IMAGE_ONLY", "THREE_D_ONLY", "IMAGE_AND_THREE_D"}
+UNSUPPORTED_PARAMETRIC_TEE_CATEGORIES = {
+    "trousers", "trouser", "pants", "pant",
+    "jeans", "jean", "denim",
+    "skirts", "skirt",
+    "dresses", "dress",
+    "jackets", "jacket", "outerwear",
+}
+
+
+def is_parametric_3d_supported_category(category: Optional[str]) -> bool:
+    cat = str(category or "").strip().lower()
+    return cat not in UNSUPPORTED_PARAMETRIC_TEE_CATEGORIES
+
+
+def has_usable_3d_texture_provenance(
+    garment_doc: Dict[str, Any],
+    tex_prov: Optional[Dict[str, Any]] = None,
+) -> tuple[bool, Optional[str]]:
+    """Checks whether the 3D garment asset truthfully reflects uploaded storefront photos or reconstructed geometry."""
+    prov = tex_prov if tex_prov is not None else garment_doc.get("texture_provenance")
+    if isinstance(prov, dict) and prov.get("geometry_reconstructed_from_photos"):
+        return True, None
+    if not is_parametric_3d_supported_category(garment_doc.get("category")):
+        return (
+            False,
+            f"Interactive 3D Try-On is unavailable for '{garment_doc.get('category')}' because only T-shirt/top 3D geometry is currently supported.",
+        )
+    atlas_mode = str((prov or {}).get("atlas_mode") or "")
+    has_storefront = has_any_storefront_photo(garment_doc)
+    if isinstance(prov, dict) and atlas_mode == "color_variant_procedural_swatch" and (
+        has_storefront or prov.get("has_storefront_photos_uploaded")
+    ):
+        return (
+            False,
+            "Interactive 3D Try-On is unavailable for this item because its uploaded product photos could not be cleanly mapped onto the 3D garment model.",
+        )
+    return True, None
 
 
 def has_storefront_front_photo(garment_doc: Dict[str, Any]) -> bool:
@@ -68,6 +105,7 @@ def has_any_storefront_photo(garment_doc: Dict[str, Any]) -> bool:
 def compute_try_on_capabilities(
     garment_doc: Dict[str, Any],
     size_variants: Optional[Dict[str, Any]] = None,
+    texture_provenance: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     raw_mode = str(garment_doc.get("try_on_mode") or "IMAGE_AND_THREE_D").upper()
     mode = raw_mode if raw_mode in VALID_TRY_ON_MODES else "IMAGE_AND_THREE_D"
@@ -78,14 +116,16 @@ def compute_try_on_capabilities(
         if k in ("S", "M", "L", "XS", "XL")
     )
     has_photos = has_any_storefront_photo(garment_doc)
+    tex_ok, tex_reason = has_usable_3d_texture_provenance(garment_doc, tex_prov=texture_provenance)
     image_req = mode in ("IMAGE_ONLY", "IMAGE_AND_THREE_D")
     three_d_req = mode in ("THREE_D_ONLY", "IMAGE_AND_THREE_D")
+    three_d_ready = three_d_req and has_3d and tex_ok
     return {
         "mode": mode,
         "imageTryOnEnabled": image_req and has_photos,
-        "threeDTryOnEnabled": three_d_req and has_3d,
+        "threeDTryOnEnabled": three_d_ready,
         "imageTryOnReady": image_req and has_photos,
-        "threeDTryOnReady": three_d_req and has_3d,
+        "threeDTryOnReady": three_d_ready,
         "imageDisabledReason": (
             None
             if not image_req
@@ -95,11 +135,15 @@ def compute_try_on_capabilities(
         else "The seller configured this item exclusively for Interactive 3D Try-On.",
         "threeDDisabledReason": (
             None
-            if three_d_req and has_3d
+            if three_d_ready
             else (
                 "The seller has not enabled Interactive 3D Try-On for this item."
                 if not three_d_req
-                else "3D garment model assets have not been generated and approved yet."
+                else (
+                    tex_reason
+                    if not tex_ok
+                    else "3D garment model assets have not been generated and approved yet."
+                )
             )
         ),
     }
@@ -698,6 +742,10 @@ def execute_generation_pipeline(
                 "color_variant_used": garment_doc.get("color_variant"),
             }
         else:
+            if not is_parametric_3d_supported_category(garment_doc.get("category")):
+                raise ValueError(
+                    f"3D model generation is not available for category '{garment_doc.get('category')}' without an active multi-view 3D reconstruction provider. Select 'Image Try-On only' to publish your product photos."
+                )
             from app.services.garment_platform.pattern_garment_builder import PatternGarmentBuilder
 
             atlas_out_path = str(rev_dir / f"{sku}_atlas_rev{next_rev}.png")
@@ -723,6 +771,8 @@ def execute_generation_pipeline(
                 "atlas_regions_affected": atlas_info["atlas_regions_affected"],
                 "sampled_rgb": atlas_info["sampled_rgb"],
                 "color_variant_used": atlas_info["color_variant_used"],
+                "has_storefront_photos_uploaded": bool(atlas_info.get("has_storefront_photos_uploaded", False)),
+                "photo_texture_usable": bool(atlas_info.get("photo_texture_usable", False)),
                 "atlas_file": os.path.basename(atlas_info["atlas_path"]) if atlas_info["atlas_path"] else "garment_texture_diffuse.png",
             }
 
@@ -1225,7 +1275,11 @@ def _publish_revision_locked(
     if try_on_mode in ("THREE_D_ONLY", "IMAGE_AND_THREE_D") and not copied["size_variants"]:
         raise ValueError(f"Cannot publish {sku} as '{try_on_mode}' without approved S/M/L 3D assets.")
 
-    caps = compute_try_on_capabilities(garment_doc, size_variants=copied["size_variants"])
+    caps = compute_try_on_capabilities(
+        garment_doc,
+        size_variants=copied["size_variants"],
+        texture_provenance=rev_doc.get("texture_provenance"),
+    )
     now = datetime.now(timezone.utc).isoformat()
     published_ver = f"v{rev}.0"
 
@@ -1295,6 +1349,13 @@ def _publish_revision_locked(
                     "storefront_images": copied["storefront_images"],
                     "try_on_mode": try_on_mode,
                     "try_on_capabilities": caps,
+                    "texture_provenance": {
+                        "atlas_mode": (rev_doc.get("texture_provenance") or {}).get("atlas_mode"),
+                        "geometry_source": (rev_doc.get("texture_provenance") or {}).get("geometry_source", "parametric_pattern_and_measurements"),
+                        "geometry_reconstructed_from_photos": bool((rev_doc.get("texture_provenance") or {}).get("geometry_reconstructed_from_photos", False)),
+                        "has_storefront_photos_uploaded": bool((rev_doc.get("texture_provenance") or {}).get("has_storefront_photos_uploaded", False)),
+                        "photo_texture_usable": bool((rev_doc.get("texture_provenance") or {}).get("photo_texture_usable", False)),
+                    } if rev_doc.get("texture_provenance") else None,
                     "seller_name": garment_doc.get("seller_name", "WearWise Studio Merchant"),
                     "qa_summary": {
                         "qa_id": rev_doc.get("qa_id"),

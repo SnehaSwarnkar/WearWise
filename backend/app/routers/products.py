@@ -29,6 +29,13 @@ MONOREPO_ROOT = Path(__file__).resolve().parents[3]
 PUBLISHED_CATALOG_ROOT = MONOREPO_ROOT / "WEARWISE-BODY-ENGINE" / "artifacts" / "published_catalog"
 
 VALID_TRY_ON_MODES = {"IMAGE_ONLY", "THREE_D_ONLY", "IMAGE_AND_THREE_D"}
+UNSUPPORTED_PARAMETRIC_TEE_CATEGORIES = {
+    "trousers", "trouser", "pants", "pant",
+    "jeans", "jean", "denim",
+    "skirts", "skirt",
+    "dresses", "dress",
+    "jackets", "jacket", "outerwear",
+}
 
 _vton_status_cache: dict[str, Any] = {"ts": 0.0, "data": None}
 
@@ -131,11 +138,14 @@ def build_try_on_capabilities(
     has_photos: bool = True,
     image_prep_passed: bool = True,
     vton_status: Optional[dict[str, Any]] = None,
+    category: Optional[str] = None,
+    texture_provenance: Optional[dict[str, Any]] = None,
 ) -> dict[str, Any]:
     """
     Computes server-authoritative dual-mode capabilities cleanly separating:
       1. Seller-selected options & prepared product assets
       2. Platform VTON provider configuration and health
+      3. Parametric tee category / uploaded photo texture usability
     Image Try-On becomes ready ONLY when all 4 gates pass.
     """
     effective_mode = _normalize_mode(mode, has_3d_assets)
@@ -146,9 +156,19 @@ def build_try_on_capabilities(
     vton_configured = bool(vton.get("configured", False))
     vton_healthy = bool(vton.get("healthy", False))
 
+    tex_prov = texture_provenance if isinstance(texture_provenance, dict) else {}
+    reconstructed = bool(tex_prov.get("geometry_reconstructed_from_photos", False))
+    cat_low = str(category or "").strip().lower()
+    category_supported_3d = reconstructed or (cat_low not in UNSUPPORTED_PARAMETRIC_TEE_CATEGORIES)
+    atlas_mode = str(tex_prov.get("atlas_mode") or "")
+    texture_usable_3d = reconstructed or not (
+        atlas_mode == "color_variant_procedural_swatch"
+        and (has_photos or bool(tex_prov.get("has_storefront_photos_uploaded")))
+    )
+
     image_assets_ready = bool(has_photos and image_prep_passed)
     image_enabled = bool(image_requested and image_assets_ready and vton_configured and vton_healthy)
-    three_d_enabled = bool(three_d_requested and has_3d_assets)
+    three_d_enabled = bool(three_d_requested and has_3d_assets and category_supported_3d and texture_usable_3d)
 
     image_reason: Optional[str] = None
     if not image_requested:
@@ -163,6 +183,14 @@ def build_try_on_capabilities(
     three_d_reason: Optional[str] = None
     if not three_d_requested:
         three_d_reason = "The seller has not enabled Interactive 3D Try-On for this item."
+    elif not category_supported_3d:
+        three_d_reason = (
+            f"Interactive 3D Try-On is unavailable for '{category}' because only T-shirt/top 3D geometry is currently supported."
+        )
+    elif not texture_usable_3d:
+        three_d_reason = (
+            "Interactive 3D Try-On is unavailable for this item because its uploaded product photos could not be cleanly mapped onto the 3D garment model."
+        )
     elif not has_3d_assets:
         three_d_reason = "3D garment model assets have not been approved for this item yet."
 
@@ -203,7 +231,13 @@ def _enrich_product(prod: dict) -> dict:
         isinstance(v, dict) and bool(v.get("asset_url")) for v in size_variants.values()
     )
     has_photos = bool(prod.get("image") or prod.get("storefront_images") or prod.get("has_storefront_photos"))
-    caps = build_try_on_capabilities(prod.get("try_on_mode"), has_3d_assets=has_3d, has_photos=has_photos)
+    caps = build_try_on_capabilities(
+        prod.get("try_on_mode"),
+        has_3d_assets=has_3d,
+        has_photos=has_photos,
+        category=prod.get("category"),
+        texture_provenance=prod.get("texture_provenance"),
+    )
     avg, cnt = _review_stats_for_sku(sku)
     return {
         **prod,
@@ -232,10 +266,12 @@ def _pub_doc_to_product(pub: dict) -> dict:
         has_3d_assets=has_3d,
         has_photos=has_photos,
         image_prep_passed=image_prep_passed,
+        category=pub.get("category"),
+        texture_provenance=pub.get("texture_provenance"),
     )
 
     avg, cnt = _review_stats_for_sku(sku)
-    raw_colors = pub.get("colors") or ([pub.get("color_variant")] if pub.get("color_variant") else ["#ff3d9a", "#ffffff", "#1d1d1d"])
+    raw_colors = pub.get("colors") or ([pub.get("color_variant")] if pub.get("color_variant") else ["#1d1d1d"])
     clean_colors = [c for c in raw_colors if isinstance(c, str) and c.strip()] or ["#1d1d1d"]
 
     return {
@@ -243,7 +279,7 @@ def _pub_doc_to_product(pub: dict) -> dict:
         "name": pub.get("name", sku),
         "category": pub.get("category", "Tops"),
         "price": int(round(float(pub.get("price", 2999)))),
-        "match": "Verified 3D Fit" if has_3d else "Photo Try-On Ready",
+        "match": "Verified 3D Fit" if caps.get("threeDTryOnEnabled") else "Product Photos Ready",
         "className": "product-pink",
         "colors": clean_colors,
         "image": lead_img,
@@ -254,11 +290,15 @@ def _pub_doc_to_product(pub: dict) -> dict:
         "sku": sku,
         "published_revision": pub.get("active_revision"),
         "published_version": pub.get("published_version"),
+        "published_at": pub.get("published_at"),
+        "updated_at": pub.get("updated_at"),
+        "created_at": pub.get("published_at") or pub.get("updated_at"),
         "available_sizes": pub.get("available_sizes", ["S", "M", "L"]),
         "size_variants": size_variants,
         "measurement_chart": pub.get("measurement_chart"),
         "material_profile": pub.get("material_profile"),
         "storefront_images": storefront_imgs,
+        "texture_provenance": pub.get("texture_provenance"),
         "qa_summary": pub.get("qa_summary"),
         "try_on_mode": caps.get("mode", "IMAGE_AND_THREE_D"),
         "tryOnCapabilities": caps,

@@ -37,6 +37,7 @@ from app.services.garment_platform.pattern_engine import (
 from app.services.garment_platform.qa_engine import GarmentQAEngine
 from app.services.garment_platform.asset_manager import GarmentAssetManager
 from app.services.garment_platform.lifecycle_store import (
+    BODY_ENGINE_ROOT,
     COLL_ASSETS,
     COLL_JOBS,
     COLL_REVISIONS,
@@ -47,6 +48,7 @@ from app.services.garment_platform.lifecycle_store import (
     ensure_garment_indexes,
     execute_generation_pipeline,
     get_revision_doc,
+    has_usable_3d_texture_provenance,
     list_revisions,
     mark_downstream_stale,
     prepare_image_tryon_revision,
@@ -210,7 +212,7 @@ class ProductIdentityPayload(BaseModel):
     category: str = Field("T-Shirt", example="T-Shirt")
     subcategory: str = Field("Oversized Drop-Shoulder Tee", example="Oversized Drop-Shoulder Tee")
     description: str = Field("", example="Heavyweight boxy crewneck tee with dropped shoulders.")
-    color_variant: str = Field("Coral Pink / White Trim", example="Coral Pink / White Trim")
+    color_variant: str = Field("", example="Olive Green")
     color_variants: Optional[List[str]] = None
     price: float = Field(2999.0, example=2999.0)
     currency: str = Field("INR", example="INR")
@@ -447,6 +449,13 @@ def list_merchant_garments(
         if "try_on_mode" not in d:
             d["try_on_mode"] = "IMAGE_AND_THREE_D"
         d["try_on_capabilities"] = compute_try_on_capabilities(d)
+    docs.sort(
+        key=lambda d: (
+            1 if d.get("id") != PRISTINE_SEED_ID else 0,
+            str(d.get("updated_at") or d.get("created_at") or ""),
+        ),
+        reverse=True,
+    )
     return docs
 
 
@@ -546,6 +555,48 @@ def get_digital_garment(
     return _require_owned_garment(garment_id, auth_brand_id, allow_sku=True)
 
 
+class ProductIdentityUpdatePayload(BaseModel):
+    name: Optional[str] = None
+    category: Optional[str] = None
+    subcategory: Optional[str] = None
+    description: Optional[str] = None
+    color_variant: Optional[str] = None
+    color_variants: Optional[List[str]] = None
+    price: Optional[float] = None
+    available_sizes: Optional[List[str]] = None
+    try_on_mode: Optional[str] = None
+
+
+@router.patch("/{garment_id}")
+def update_digital_garment_identity(
+    garment_id: str,
+    payload: ProductIdentityUpdatePayload,
+    auth_brand_id: uuid.UUID = Depends(get_current_brand_id),
+):
+    """Updates an existing merchant-owned garment identity without recreating or overwriting its ID."""
+    garment = _require_owned_garment(garment_id, auth_brand_id)
+    raw = payload.model_dump(exclude_none=True)
+    if "try_on_mode" in raw:
+        mode = str(raw["try_on_mode"]).upper()
+        if mode not in VALID_TRY_ON_MODES:
+            raise HTTPException(status_code=400, detail=f"Invalid try_on_mode '{raw['try_on_mode']}'.")
+        raw["try_on_mode"] = mode
+    if not raw:
+        return garment
+
+    now = datetime.now(timezone.utc).isoformat()
+    updates: Dict[str, Any] = {**raw, "updated_at": now}
+    if any(k in raw for k in ("category", "color_variant", "available_sizes")):
+        updates.update(mark_downstream_stale(garment, "Product identity/category/color updated"))
+
+    merged = {**garment, **updates}
+    updates["try_on_capabilities"] = compute_try_on_capabilities(merged)
+    mongo.update_document(COLL_GARMENTS, {"id": garment_id}, {"$set": updates})
+    garment.update(updates)
+    record_audit_event(garment_id, garment.get("sku", ""), str(auth_brand_id), "GARMENT_IDENTITY_UPDATED", {"fields": sorted(raw.keys())})
+    return garment
+
+
 @router.post("/{garment_id}/images")
 async def upload_viewpoint_image(
     garment_id: str,
@@ -588,12 +639,12 @@ async def upload_viewpoint_image(
     if val_res.get("width", 0) < 16 or val_res.get("height", 0) < 16:
         raise HTTPException(status_code=400, detail="Uploaded image dimensions must be at least 16x16 pixels.")
 
-    storage_dir = os.path.join(os.getcwd(), "artifacts", "merchant_uploads", garment_id)
-    os.makedirs(storage_dir, exist_ok=True)
+    uploads_dir = BODY_ENGINE_ROOT / "artifacts" / "merchant_uploads" / garment_id
+    uploads_dir.mkdir(parents=True, exist_ok=True)
     img_id = str(uuid.uuid4())[:8]
     ext = val_res["ext"]
     filename = f"{viewpoint}_{img_id}{ext}"
-    filepath = os.path.join(storage_dir, filename)
+    filepath = str(uploads_dir / filename)
 
     with open(filepath, "wb") as f:
         f.write(content)
@@ -663,9 +714,15 @@ def get_uploaded_image_content(
     target = next((im for im in garment.get("images_meta", []) if im.get("id") == image_id), None)
     if not target:
         raise HTTPException(status_code=404, detail=f"Image {image_id} not found")
-    fpath = target.get("local_path") or os.path.join(
-        os.getcwd(), "artifacts", "merchant_uploads", garment_id, str(target.get("filename_on_disk") or "")
-    )
+    fpath = target.get("local_path")
+    if not fpath or not os.path.exists(fpath):
+        fpath = str(
+            BODY_ENGINE_ROOT
+            / "artifacts"
+            / "merchant_uploads"
+            / garment_id
+            / os.path.basename(str(target.get("filename_on_disk") or ""))
+        )
     if not fpath or not os.path.exists(fpath):
         raise HTTPException(status_code=404, detail="Image file missing on storage")
     ext = os.path.splitext(fpath)[1].lower()
@@ -900,6 +957,8 @@ def ai_reconstruct_pattern(
             status_code=exc.status_code,
             detail={"code": exc.code, "message": str(exc)},
         )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
     except RuntimeError:
         raise HTTPException(
             status_code=501,
@@ -1042,6 +1101,8 @@ def generate_3d_digital_garment(
             status_code=exc.status_code,
             detail={"code": exc.code, "message": str(exc)},
         )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
 
 
 @router.get("/{garment_id}/revisions")
@@ -1228,6 +1289,8 @@ def _sanitize_shopper_texture_provenance(raw_prov: Optional[Dict[str, Any]]) -> 
         "geometry_source": raw_prov.get("geometry_source", "parametric_pattern_and_measurements"),
         "geometry_reconstructed_from_photos": bool(raw_prov.get("geometry_reconstructed_from_photos", False)),
         "uv_layout_shared_torso_sleeves": bool(raw_prov.get("uv_layout_shared_torso_sleeves", False)),
+        "has_storefront_photos_uploaded": bool(raw_prov.get("has_storefront_photos_uploaded", False)),
+        "photo_texture_usable": bool(raw_prov.get("photo_texture_usable", False)),
         "panel_provenance": safe_panels,
         "unused_storefront_views": [
             {"viewpoint": v.get("viewpoint"), "reason": v.get("reason")}
@@ -1500,6 +1563,19 @@ def _resolve_shopper_publication_context(
             status_code=403,
             detail=f"Interactive 3D Try-On is disabled for '{garment.get('sku', garment_id)}' (seller configured IMAGE_ONLY).",
         )
+
+    if not _is_pristine_seed_garment(garment):
+        active_prov = (
+            (rev_doc or {}).get("texture_provenance")
+            if (rev_doc is not None and rev_doc.get("texture_provenance") is not None)
+            else garment.get("texture_provenance")
+        )
+        tex_ok, tex_reason = has_usable_3d_texture_provenance(garment, tex_prov=active_prov)
+        if not tex_ok:
+            raise HTTPException(
+                status_code=403,
+                detail=tex_reason or f"Interactive 3D Try-On is unavailable for '{garment.get('sku', garment_id)}'.",
+            )
 
     if revision is not None and int(revision) != int(pub_rev):
         raise HTTPException(

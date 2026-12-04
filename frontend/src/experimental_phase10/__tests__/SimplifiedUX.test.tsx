@@ -81,7 +81,89 @@ describe('Phase 11.5 Simplified Shopper & Seller UX', () => {
     expect(bodyText).toContain('Your Recommended Size');
     expect(bodyText).toContain('Why this size?');
     expect(bodyText).toContain('Compare Sizes');
-    expect(bodyText).not.toMatch(/web_worker|SHA-256|Developer Diagnostics|FPS|Welded Particles/i);
+    expect(screen.getByTestId('tryon-appearance-disclosure').textContent).toContain('parametric');
+    expect(bodyText).not.toMatch(/web_worker|SHA-256|Developer Diagnostics|FPS|Welded Particles|Open Seller Studio|\brev1\b/i);
+  });
+
+  it('defaults /try-on to newly published seller photo garment instead of Coral Pink prototype and shows real photos when 3D is disabled', async () => {
+    globalThis.fetch = vi.fn().mockImplementation((url: string) => {
+      if (url.includes('/api/products/') && !url.includes('/sku/')) {
+        return Promise.resolve({
+          ok: true,
+          json: async () => [
+            {
+              id: 1,
+              sku: 'TSH-WW-CREW-001',
+              name: 'Cherry Baby Tee',
+              category: 'Tops',
+              price: 799,
+              tryOnCapabilities: { threeDTryOnEnabled: true, imageTryOnEnabled: false },
+            },
+            {
+              id: 42,
+              sku: 'JKT-SELLER-REAL-01',
+              name: 'Seller Indigo Workwear Jacket',
+              category: 'Jackets',
+              price: 3499,
+              published_revision: 1,
+              published_at: '2026-12-04T12:00:00Z',
+              image: '/api/products/sku/JKT-SELLER-REAL-01/revisions/1/images/front.png',
+              storefront_images: [
+                { id: 'f1', viewpoint: 'front', url: '/api/products/sku/JKT-SELLER-REAL-01/revisions/1/images/front.png' },
+              ],
+              tryOnCapabilities: {
+                mode: 'IMAGE_ONLY',
+                imageTryOnEnabled: false,
+                threeDTryOnEnabled: false,
+                threeDDisabledReason: 'Interactive 3D Try-On is unavailable for Jackets because only T-shirt/top 3D geometry is currently supported.',
+              },
+            },
+          ],
+        });
+      }
+      if (url.includes('/api/products/sku/JKT-SELLER-REAL-01')) {
+        return Promise.resolve({
+          ok: true,
+          json: async () => ({
+            id: 42,
+            sku: 'JKT-SELLER-REAL-01',
+            name: 'Seller Indigo Workwear Jacket',
+            category: 'Jackets',
+            price: 3499,
+            published_revision: 1,
+            image: '/api/products/sku/JKT-SELLER-REAL-01/revisions/1/images/front.png',
+            storefront_images: [
+              { id: 'f1', viewpoint: 'front', url: '/api/products/sku/JKT-SELLER-REAL-01/revisions/1/images/front.png' },
+            ],
+            tryOnCapabilities: {
+              mode: 'IMAGE_ONLY',
+              imageTryOnEnabled: false,
+              threeDTryOnEnabled: false,
+              threeDDisabledReason: 'Interactive 3D Try-On is unavailable for Jackets because only T-shirt/top 3D geometry is currently supported.',
+            },
+          }),
+        });
+      }
+      return Promise.resolve({ ok: true, json: async () => [] });
+    }) as any;
+
+    render(
+      <MemoryRouter initialEntries={['/try-on']}>
+        <BodyEngineAuthProvider>
+          <StoreAuthProvider>
+            <ExperimentalTryOnPage />
+          </StoreAuthProvider>
+        </BodyEngineAuthProvider>
+      </MemoryRouter>
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId('tryon-3d-disabled-view')).toBeTruthy();
+    });
+    expect(screen.getByTestId('tryon-garment-heading').textContent).toBe('Seller Indigo Workwear Jacket');
+    expect(screen.getByTestId('tryon-fallback-main-image').getAttribute('src')).toContain('JKT-SELLER-REAL-01');
+    expect(screen.getByTestId('tryon-3d-disabled-reason').textContent).toContain('Jackets');
+    expect(document.body.textContent).not.toMatch(/Open Seller Studio|Coral Pink|\brev1\b/i);
   });
 
   it('renders Seller Product Studio with simplified stage labels and status guidance', () => {

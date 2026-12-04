@@ -105,6 +105,7 @@ interface ResolvedGarmentAsset {
   measurements?: Record<string, any>;
   all_size_measurements?: Record<string, Record<string, any>>;
   texture_provenance?: TextureProvenanceSummary | null;
+  geometry_reconstructed_from_photos?: boolean;
 }
 
 const CONSUMER_POSES = [
@@ -199,12 +200,18 @@ export default function ExperimentalTryOnPage() {
 
   const [garmentMeta, setGarmentMeta] = useState<ResolvedGarmentAsset | null>(null);
   const [catalogProduct, setCatalogProduct] = useState<any>(null);
-  const [loadState, setLoadState] = useState<'loading' | 'ready' | 'error'>('loading');
+  const [loadState, setLoadState] = useState<'loading' | 'ready' | 'disabled_3d' | 'error'>('loading');
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [disabled3dReason, setDisabled3dReason] = useState<string | null>(null);
+  const [activePhotoIdx, setActivePhotoIdx] = useState<number>(0);
 
   useEffect(() => {
     setSelectedSize(urlSize || 'M');
   }, [urlSize]);
+
+  useEffect(() => {
+    setActivePhotoIdx(0);
+  }, [explicitSku, resolvedDefaultSku]);
 
   useEffect(() => {
     let alive = true;
@@ -212,26 +219,37 @@ export default function ExperimentalTryOnPage() {
       .then((list) => {
         if (!alive) return;
         const rows = Array.isArray(list) ? list : [];
-        const ready3d = rows.filter(
-          (p: any) =>
-            p?.sku &&
-            (p?.tryOnCapabilities ? Boolean(p.tryOnCapabilities.threeDTryOnEnabled) : p?.try_on_mode !== 'IMAGE_ONLY')
-        );
-        setCatalogOptions(ready3d);
+        const isAcceptanceSku = (s?: string) =>
+          s === 'TSH-WW-PHASE11-ACCEPTANCE-001' || s === 'TSH-WW-ACCEPTANCE-001';
+        const isCustomPublished = (p: any) =>
+          p?.published_revision != null &&
+          !isAcceptanceSku(p.sku) &&
+          (p.sku !== 'TSH-WW-CREW-001' ||
+            Number(p.published_revision) > 1 ||
+            (Array.isArray(p.storefront_images) && p.storefront_images.length > 0));
+        const tsOf = (p: any) => String(p?.published_at || p?.updated_at || p?.created_at || '');
+        const is3dReady = (p: any) =>
+          p?.tryOnCapabilities ? Boolean(p.tryOnCapabilities.threeDTryOnEnabled) : p?.try_on_mode !== 'IMAGE_ONLY';
+
+        const visible = rows
+          .filter((p: any) => p?.sku && (!isAcceptanceSku(p.sku) || p.sku === explicitSku))
+          .sort((a: any, b: any) => {
+            const ac = isCustomPublished(a) ? 1 : 0;
+            const bc = isCustomPublished(b) ? 1 : 0;
+            if (ac !== bc) return bc - ac;
+            const a3 = is3dReady(a) ? 1 : 0;
+            const b3 = is3dReady(b) ? 1 : 0;
+            if (a3 !== b3) return b3 - a3;
+            return tsOf(b).localeCompare(tsOf(a));
+          });
+        setCatalogOptions(visible);
         if (!explicitSku) {
-          const customPublished = ready3d.find(
-            (p: any) =>
-              p?.published_revision != null &&
-              p.sku !== 'TSH-WW-CREW-001' &&
-              p.sku !== 'TSH-WW-PHASE11-ACCEPTANCE-001' &&
-              p.sku !== 'TSH-WW-ACCEPTANCE-001'
-          );
-          const fallback3d =
-            customPublished ||
-            ready3d.find((p: any) => p.sku === 'TSH-WW-CREW-001') ||
-            ready3d[0] ||
-            null;
-          setResolvedDefaultSku(fallback3d?.sku || '');
+          const customList = visible.filter(isCustomPublished);
+          const custom3d = customList.find(is3dReady);
+          const customLatest = customList[0] || null;
+          const sample3d = visible.find((p: any) => p.sku === 'TSH-WW-CREW-001' && is3dReady(p)) || visible.find(is3dReady);
+          const chosenDefault = custom3d || customLatest || sample3d || visible[0] || null;
+          setResolvedDefaultSku(chosenDefault?.sku || '');
         }
       })
       .catch(() => {
@@ -316,6 +334,7 @@ export default function ExperimentalTryOnPage() {
   const resolveAndLoad = useCallback(async () => {
     setLoadState('loading');
     setErrorMsg(null);
+    setDisabled3dReason(null);
     setCartMsg(null);
 
     if (!sku) {
@@ -325,20 +344,21 @@ export default function ExperimentalTryOnPage() {
       setCatalogProduct(null);
       setGarmentMeta(null);
       setLoadState('error');
-      setErrorMsg('No published 3D-enabled garments are currently available in the catalog.');
+      setErrorMsg('No published garments are currently available in the catalog.');
       return;
     }
 
+    let prod: any = null;
     try {
-      const prod = await fetchProductBySku(sku).catch(() => null);
+      prod = await fetchProductBySku(sku).catch(() => null);
       setCatalogProduct(prod);
       if (prod?.tryOnCapabilities && prod.tryOnCapabilities.threeDTryOnEnabled === false) {
         setGarmentMeta(null);
-        setLoadState('error');
-        setErrorMsg(
+        setDisabled3dReason(
           prod.tryOnCapabilities.threeDDisabledReason ||
-            `Interactive 3D Try-On is disabled by the seller for '${sku}'.`
+            'Interactive 3D Try-On is disabled for this item.'
         );
+        setLoadState('disabled_3d');
         return;
       }
 
@@ -353,6 +373,13 @@ export default function ExperimentalTryOnPage() {
         } catch {
           // ignore non-JSON body
         }
+        const hasImagery = Boolean(prod?.image || (Array.isArray(prod?.storefront_images) && prod.storefront_images.length > 0));
+        if (prod && (res.status === 403 || hasImagery)) {
+          setGarmentMeta(null);
+          setDisabled3dReason(detail || 'Interactive 3D Try-On is currently unavailable for this item.');
+          setLoadState('disabled_3d');
+          return;
+        }
         throw new Error(`3D garment unavailable for ${sku} (${detail})`);
       }
       const meta: ResolvedGarmentAsset = await res.json();
@@ -366,9 +393,24 @@ export default function ExperimentalTryOnPage() {
         sku !== 'TSH-WW-CREW-001' ||
         (Boolean(meta.texture_provenance?.atlas_mode) &&
           meta.texture_provenance?.atlas_mode !== 'prototype_default_atlas');
-      if (usesPrototypeUrl && isCustomOrModified) {
+      const tp: any = meta.texture_provenance;
+      const unmappedPhotoSwatchFallback = Boolean(
+        tp &&
+          !tp.geometry_reconstructed_from_photos &&
+          tp.atlas_mode === 'color_variant_procedural_swatch' &&
+          tp.has_storefront_photos_uploaded
+      );
+      if ((usesPrototypeUrl && isCustomOrModified) || unmappedPhotoSwatchFallback) {
+        if (prod && (prod.image || prod.storefront_images?.length)) {
+          setGarmentMeta(null);
+          setDisabled3dReason(
+            'Interactive 3D Try-On is unavailable for this item because its uploaded product photos could not be cleanly mapped onto the 3D garment model.'
+          );
+          setLoadState('disabled_3d');
+          return;
+        }
         throw new Error(
-          `Refusing fallback to default Coral Pink prototype for custom garment '${sku}'. Rebuild and re-publish this garment in Seller Studio.`
+          `3D garment preview is unavailable for '${sku}' because its uploaded appearance could not be applied to the 3D model.`
         );
       }
 
@@ -378,7 +420,7 @@ export default function ExperimentalTryOnPage() {
     } catch (err: any) {
       setGarmentMeta(null);
       setLoadState('error');
-      setErrorMsg(err?.message || `Unable to load the 3D preview for garment '${sku}' (Size ${selectedSize}).`);
+      setErrorMsg(err?.message || `Unable to load the 3D preview for '${sku}' (Size ${selectedSize}).`);
     }
   }, [sku, selectedSize, requestedRev, catalogLoaded]);
 
@@ -657,15 +699,16 @@ export default function ExperimentalTryOnPage() {
   };
 
   const handleAddToCart = async () => {
-    if (!garmentMeta || addingToCart) return;
+    const activeItem = garmentMeta || catalogProduct;
+    if (!activeItem || addingToCart) return;
     setAddingToCart(true);
     setCartMsg(null);
     try {
       await addToCart({
         id: catalogProduct?.id || 1,
-        sku: garmentMeta.sku,
-        published_revision: garmentMeta.revision,
-        name: garmentMeta.name,
+        sku: garmentMeta?.sku || catalogProduct?.sku || sku,
+        published_revision: garmentMeta?.revision || catalogProduct?.published_revision || undefined,
+        name: garmentMeta?.name || catalogProduct?.name || sku,
         price: catalogProduct?.price || 2999,
         size: selectedSize,
         quantity: 1,
@@ -673,7 +716,7 @@ export default function ExperimentalTryOnPage() {
         brand: catalogProduct?.seller_name || catalogProduct?.brand || 'WEARWISE EDIT',
         color: selectedColor,
       });
-      setCartMsg(`Added ${garmentMeta.name} (Size ${selectedSize}) to your bag.`);
+      setCartMsg(`Added ${garmentMeta?.name || catalogProduct?.name || sku} (Size ${selectedSize}) to your bag.`);
     } catch {
       setCartMsg('We could not add this item to your bag right now. Please try again.');
     } finally {
@@ -681,9 +724,27 @@ export default function ExperimentalTryOnPage() {
     }
   };
 
+  const productGalleryImages = useMemo(() => {
+    const urls: string[] = [];
+    if (Array.isArray(catalogProduct?.storefront_images)) {
+      catalogProduct.storefront_images.forEach((im: any) => {
+        if (im?.url && !urls.includes(im.url)) urls.push(im.url);
+      });
+    }
+    if (catalogProduct?.image && !urls.includes(catalogProduct.image)) {
+      urls.unshift(catalogProduct.image);
+    }
+    return urls;
+  }, [catalogProduct]);
+
   const fitGuidance = useMemo(() => {
-    const sizes = garmentMeta?.available_sizes?.length ? garmentMeta.available_sizes : ['S', 'M', 'L'];
-    const allM = garmentMeta?.all_size_measurements || {};
+    const sizes: string[] =
+      garmentMeta?.available_sizes?.length
+        ? garmentMeta.available_sizes
+        : catalogProduct?.available_sizes?.length
+          ? catalogProduct.available_sizes
+          : ['S', 'M', 'L'];
+    const allM = garmentMeta?.all_size_measurements || catalogProduct?.measurement_chart || {};
     const getDims = (sz: string): { chest: number; shoulder: number | null } | null => {
       const m = allM[sz] || (sz === selectedSize ? garmentMeta?.measurements : null);
       if (!m) return null;
@@ -731,7 +792,7 @@ export default function ExperimentalTryOnPage() {
       comparisons,
       selectedDims: currentComp?.dims || null,
     };
-  }, [garmentMeta, activeAvatar, selectedSize]);
+  }, [garmentMeta, catalogProduct, activeAvatar, selectedSize]);
 
   return (
     <div style={{ minHeight: '100vh', background: '#FFF8F1', color: '#151515' }}>
@@ -747,7 +808,7 @@ export default function ExperimentalTryOnPage() {
             </h1>
             <p style={{ fontSize: '15px', fontWeight: 700, margin: 0, color: '#151515' }}>
               ₹{Number(catalogProduct?.price ?? 2999).toLocaleString('en-IN')} · Size {selectedSize}
-              {sku ? ` · SKU ${sku}` : ''}
+              {(catalogProduct?.seller_name || catalogProduct?.brand) ? ` · ${catalogProduct?.seller_name || catalogProduct?.brand}` : ''}
               {selectedColor ? ` · ${selectedColor}` : ''}
             </p>
             <div style={{ marginTop: '6px' }}>
@@ -773,7 +834,7 @@ export default function ExperimentalTryOnPage() {
             <button
               type="button"
               data-testid="add-to-cart-btn"
-              disabled={loadState !== 'ready' || addingToCart}
+              disabled={(loadState !== 'ready' && loadState !== 'disabled_3d') || addingToCart}
               onClick={handleAddToCart}
               style={{
                 padding: '10px 20px',
@@ -782,7 +843,7 @@ export default function ExperimentalTryOnPage() {
                 fontWeight: 900,
                 fontSize: '13px',
                 background: '#D8FF3F',
-                cursor: loadState === 'ready' && !addingToCart ? 'pointer' : 'not-allowed',
+                cursor: (loadState === 'ready' || loadState === 'disabled_3d') && !addingToCart ? 'pointer' : 'not-allowed',
               }}
             >
               {addingToCart ? 'Adding...' : `Add Size ${selectedSize} to Bag`}
@@ -811,19 +872,152 @@ export default function ExperimentalTryOnPage() {
                   View Product Listing
                 </Link>
               )}
-              <Link to="/explore" style={{ padding: '5px 12px', fontWeight: 800, borderRadius: '6px', border: '1px solid #151515', background: '#fff', color: '#151515', textDecoration: 'none' }}>
+              <Link to="/explore" style={{ padding: '5px 12px', fontWeight: 800, borderRadius: '6px', border: '1px solid #151515', background: '#D8FF3F', color: '#151515', textDecoration: 'none' }}>
                 Browse Storefront
-              </Link>
-              <Link to="/seller/studio" style={{ padding: '5px 12px', fontWeight: 800, borderRadius: '6px', border: '1px solid #151515', background: '#D8FF3F', color: '#151515', textDecoration: 'none' }}>
-                Open Seller Studio
               </Link>
             </div>
           </div>
         )}
 
         <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(320px, 1fr))', gap: '20px', alignItems: 'start' }}>
-          {/* 3D Try-On Viewport */}
+          {/* Left Column: 3D Try-On Viewport OR Real Product Imagery Fallback when 3D is Disabled */}
           <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
+            {loadState === 'disabled_3d' ? (
+              <div
+                data-testid="tryon-3d-disabled-view"
+                style={{
+                  background: '#ffffff',
+                  border: '2px solid #151515',
+                  borderRadius: '14px',
+                  overflow: 'hidden',
+                  padding: '18px',
+                }}
+              >
+                <div
+                  data-testid="tryon-3d-disabled-reason"
+                  style={{
+                    padding: '12px 14px',
+                    borderRadius: '10px',
+                    background: '#fffbeb',
+                    border: '1.5px solid #f59e0b',
+                    color: '#92400e',
+                    fontSize: '13px',
+                    fontWeight: 700,
+                    lineHeight: 1.45,
+                    marginBottom: '14px',
+                  }}
+                >
+                  <div>3D Try-On is disabled for this item: {disabled3dReason}</div>
+                  <div style={{ fontWeight: 600, marginTop: '4px', color: '#78350f' }}>
+                    Showing the seller&apos;s real product photos below instead of a substitute 3D shirt.
+                  </div>
+                </div>
+
+                {productGalleryImages.length > 0 ? (
+                  <div>
+                    <div
+                      style={{
+                        border: '2px solid #151515',
+                        borderRadius: '12px',
+                        overflow: 'hidden',
+                        background: '#f8fafc',
+                        height: '420px',
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                      }}
+                    >
+                      <img
+                        data-testid="tryon-fallback-main-image"
+                        src={productGalleryImages[Math.min(activePhotoIdx, productGalleryImages.length - 1)]}
+                        alt={catalogProduct?.name || sku || 'Garment photo'}
+                        style={{ width: '100%', height: '100%', objectFit: 'contain' }}
+                      />
+                    </div>
+                    {productGalleryImages.length > 1 && (
+                      <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', marginTop: '10px' }}>
+                        {productGalleryImages.map((imgSrc, idx) => (
+                          <button
+                            key={imgSrc}
+                            type="button"
+                            onClick={() => setActivePhotoIdx(idx)}
+                            style={{
+                              width: '64px',
+                              height: '64px',
+                              padding: 0,
+                              borderRadius: '8px',
+                              overflow: 'hidden',
+                              border: idx === activePhotoIdx ? '3px solid #FF3D9A' : '2px solid #151515',
+                              cursor: 'pointer',
+                              background: '#fff',
+                            }}
+                          >
+                            <img src={imgSrc} alt={`${catalogProduct?.name || 'Product'} view ${idx + 1}`} style={{ width: '100%', height: '100%', objectFit: 'cover' }} />
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                ) : (
+                  <div style={{ padding: '40px 20px', textAlign: 'center', border: '1.5px dashed #cbd5e1', borderRadius: '10px', color: '#475569', fontSize: '13px' }}>
+                    Storefront product photos are not available for this item yet.
+                  </div>
+                )}
+
+                <div style={{ display: 'flex', gap: '10px', flexWrap: 'wrap', marginTop: '14px' }}>
+                  {catalogProduct?.tryOnCapabilities?.imageTryOnEnabled && (
+                    <Link
+                      to={`/image-try-on?sku=${encodeURIComponent(sku)}&size=${encodeURIComponent(selectedSize)}`}
+                      style={{
+                        padding: '8px 14px',
+                        borderRadius: '8px',
+                        border: '2px solid #151515',
+                        background: '#151515',
+                        color: '#fff',
+                        fontWeight: 800,
+                        fontSize: '12px',
+                        textDecoration: 'none',
+                      }}
+                    >
+                      Open Photo Try-On →
+                    </Link>
+                  )}
+                  {sku && (
+                    <Link
+                      to={`/product/${encodeURIComponent(sku)}`}
+                      style={{
+                        padding: '8px 14px',
+                        borderRadius: '8px',
+                        border: '2px solid #151515',
+                        background: '#FFF8F1',
+                        color: '#151515',
+                        fontWeight: 800,
+                        fontSize: '12px',
+                        textDecoration: 'none',
+                      }}
+                    >
+                      View Product Details →
+                    </Link>
+                  )}
+                </div>
+              </div>
+            ) : loadState === 'error' ? (
+              <div
+                style={{
+                  background: '#ffffff',
+                  border: '2px solid #151515',
+                  borderRadius: '14px',
+                  padding: '32px 20px',
+                  textAlign: 'center',
+                  color: '#475569',
+                  fontSize: '14px',
+                  fontWeight: 700,
+                }}
+              >
+                3D preview unavailable for this selection.
+              </div>
+            ) : (
+            <>
             <div style={{ position: 'relative', border: '2px solid #151515', borderRadius: '14px', overflow: 'hidden', background: '#5a0b23', minHeight: '560px' }}>
               {loadState === 'loading' && (
                 <div style={{ position: 'absolute', inset: 0, display: 'flex', alignItems: 'center', justifyContent: 'center', color: '#fff', fontWeight: 800 }}>
@@ -915,6 +1109,8 @@ export default function ExperimentalTryOnPage() {
                 </p>
               </div>
             )}
+            </>
+            )}
           </div>
 
           {/* Shopper Fit & Purchase Controls */}
@@ -924,13 +1120,8 @@ export default function ExperimentalTryOnPage() {
               <div style={{ background: '#fff', border: '2px solid #151515', borderRadius: '14px', padding: '14px 16px' }}>
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '6px' }}>
                   <label htmlFor="tryon-garment-select" style={{ fontSize: '12px', fontWeight: 800, textTransform: 'uppercase' }}>
-                    Selected 3D Garment
+                    Selected Garment
                   </label>
-                  {garmentMeta?.revision != null && (
-                    <span style={{ fontSize: '11px', fontWeight: 800, color: '#64748b' }}>
-                      rev{garmentMeta.revision}
-                    </span>
-                  )}
                 </div>
                 <select
                   id="tryon-garment-select"
@@ -957,17 +1148,19 @@ export default function ExperimentalTryOnPage() {
                 >
                   {sku && !catalogOptions.some((p) => p.sku === sku) && (
                     <option value={sku}>
-                      {sku} — {garmentMeta?.name || catalogProduct?.name || 'Selected Item'}
+                      {garmentMeta?.name || catalogProduct?.name || sku}
                     </option>
                   )}
                   {catalogOptions.map((p) => (
                     <option key={p.sku} value={p.sku}>
-                      {p.sku} — {p.name}
+                      {p.name}{p?.tryOnCapabilities?.threeDTryOnEnabled === false ? ' (Photos Only)' : ''}
                     </option>
                   ))}
                 </select>
 
-                {garmentMeta?.texture_provenance && (
+                {loadState !== 'disabled_3d' &&
+                  (garmentMeta?.texture_provenance ||
+                    (garmentMeta && !garmentMeta?.geometry_reconstructed_from_photos)) && (
                   <div
                     data-testid="tryon-appearance-disclosure"
                     style={{
@@ -982,29 +1175,25 @@ export default function ExperimentalTryOnPage() {
                     }}
                   >
                     <div>
-                      <strong>3D Shape:</strong> Parametric boxy tee pattern &amp; garment measurements (photos do not reconstruct 3D shape).
+                      <strong>3D Shape:</strong> Standard parametric tee pattern adjusted to this item&apos;s size measurements (storefront photos provide surface appearance and do not reconstruct 3D shape).
                     </div>
-                    {garmentMeta.texture_provenance.panel_provenance ? (
+                    {garmentMeta?.texture_provenance?.panel_provenance ? (
                       <div style={{ marginTop: '2px' }}>
-                        <strong>Panel Appearance:</strong>{' '}
+                        <strong>Appearance:</strong>{' '}
                         {(() => {
                           const pp = garmentMeta.texture_provenance?.panel_provenance || {};
                           const fMode = pp['PANEL-FRONT-TORSO']?.mapping_mode;
                           const bMode = pp['PANEL-BACK-TORSO']?.mapping_mode;
                           const mapped: string[] = [];
-                          if (fMode === 'direct_photo_projection') mapped.push('front torso photo');
-                          if (bMode === 'direct_photo_projection') mapped.push('back torso photo');
+                          if (fMode === 'direct_photo_projection') mapped.push('front photo');
+                          if (bMode === 'direct_photo_projection') mapped.push('back photo');
                           const torsoText = mapped.length
-                            ? `Projected ${mapped.join(' & ')}`
-                            : 'Color/fabric swatch approximation';
-                          return `${torsoText}; sleeves, pocket, collar, and hem use matching swatch fallbacks (side views not mapped).`;
+                            ? `Projected from ${mapped.join(' and ')}`
+                            : 'Sampled fabric color finish';
+                          return `${torsoText}; sleeves and trim use matching fabric swatches.`;
                         })()}
                       </div>
-                    ) : (
-                      garmentMeta.texture_provenance.texture_disclaimer && (
-                        <div style={{ marginTop: '2px' }}>{garmentMeta.texture_provenance.texture_disclaimer}</div>
-                      )
-                    )}
+                    ) : null}
                   </div>
                 )}
               </div>
@@ -1087,6 +1276,8 @@ export default function ExperimentalTryOnPage() {
               </div>
             </div>
 
+            {loadState === 'ready' && (
+              <>
             {/* Fabric Feel Selector */}
             <div style={{ background: '#fff', border: '2px solid #151515', borderRadius: '14px', padding: '16px' }}>
               <div style={{ fontSize: '12px', fontWeight: 800, textTransform: 'uppercase', marginBottom: '8px' }}>
@@ -1156,6 +1347,8 @@ export default function ExperimentalTryOnPage() {
                 ))}
               </div>
             </div>
+              </>
+            )}
           </div>
         </div>
       </main>
