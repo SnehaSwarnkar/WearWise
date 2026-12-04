@@ -19,6 +19,7 @@ from datetime import datetime, timezone
 
 import httpx
 import numpy as np
+from PIL import Image, UnidentifiedImageError
 import pygltflib
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 import trimesh
@@ -451,7 +452,13 @@ class ParametricPatternBuilder:
 IMAGE_TO_3D_SCHEMA_VERSION = "wearwise.image_to_3d.v1"
 STOREFRONT_RECONSTRUCTION_VIEWS = ("front", "back", "left_side", "right_side")
 _MIN_RECONSTRUCTED_GLB_BYTES = 1024
-_MAX_RECONSTRUCTED_GLB_BYTES = 52_428_800  # 50 MiB
+_MAX_RECONSTRUCTED_GLB_BYTES = 25 * 1024 * 1024      # 25 MiB per-size GLB binary
+_MAX_RECONSTRUCTED_GLB_B64_CHARS = 35_000_000        # Bounded base64 string length (~26 MiB binary)
+_MAX_TOTAL_GLB_BYTES = 80 * 1024 * 1024              # 80 MiB aggregate decoded GLBs across all sizes
+_MAX_SINGLE_IMAGE_BYTES = 10 * 1024 * 1024           # 10 MiB raw uploaded photo
+_MAX_TOTAL_REQUEST_IMAGE_BYTES = 25 * 1024 * 1024    # 25 MiB aggregate raw photos per request
+_MAX_REQUEST_JSON_BYTES = 40 * 1024 * 1024           # 40 MiB serialized JSON request payload
+_MAX_RESPONSE_BODY_BYTES = 120 * 1024 * 1024         # 120 MiB streamed provider HTTP response payload
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
@@ -460,7 +467,11 @@ class ImageTo3DUnconfiguredError(RuntimeError):
 
 
 class ImageTo3DInputError(ValueError):
-    """Raised when uploaded storefront viewpoints or measurements are invalid for reconstruction."""
+    """Raised when uploaded storefront viewpoints, consent, or measurements are invalid for reconstruction."""
+
+    def __init__(self, message: str, *, code: str = "IMAGE_TO_3D_INPUT_ERROR") -> None:
+        super().__init__(message)
+        self.code = code
 
 
 class ImageTo3DProviderError(RuntimeError):
@@ -531,7 +542,7 @@ class ImageTo3DRequestContract(BaseModel):
 class ImageTo3DSizeArtifact(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    glb_base64: str = Field(..., min_length=8)
+    glb_base64: str = Field(..., min_length=8, max_length=_MAX_RECONSTRUCTED_GLB_B64_CHARS)
     sha256: str
     byte_length: int = Field(..., ge=_MIN_RECONSTRUCTED_GLB_BYTES, le=_MAX_RECONSTRUCTED_GLB_BYTES)
     format: str = "glb"
@@ -562,6 +573,22 @@ class ImageTo3DPatternMetadata(BaseModel):
     notes: Optional[str] = None
 
 
+def _validate_view_provenance_list(values: List[str], *, field_name: str, min_count: int) -> List[str]:
+    normed: List[str] = []
+    seen = set()
+    for raw in values:
+        vp = str(raw or "").strip().lower()
+        if vp not in STOREFRONT_RECONSTRUCTION_VIEWS:
+            raise ValueError(f"{field_name} contains unsupported viewpoint '{raw}'.")
+        if vp in seen:
+            raise ValueError(f"{field_name} contains duplicate viewpoint '{vp}'.")
+        seen.add(vp)
+        normed.append(vp)
+    if len(normed) < min_count:
+        raise ValueError(f"{field_name} must contain at least {min_count} distinct storefront viewpoints.")
+    return normed
+
+
 class ImageTo3DResponseContract(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -569,8 +596,8 @@ class ImageTo3DResponseContract(BaseModel):
     provider_name: str = Field(..., min_length=1, max_length=120)
     model_version: str = Field(..., min_length=1, max_length=120)
     reconstructed_from_photos: bool
-    views_used_for_geometry: List[str] = Field(..., min_length=1)
-    views_used_for_texture: List[str] = Field(default_factory=list)
+    views_used_for_geometry: List[str] = Field(..., min_length=2, max_length=len(STOREFRONT_RECONSTRUCTION_VIEWS))
+    views_used_for_texture: List[str] = Field(..., min_length=1, max_length=len(STOREFRONT_RECONSTRUCTION_VIEWS))
     size_variants: Dict[str, ImageTo3DSizeArtifact]
     pattern_metadata: Optional[ImageTo3DPatternMetadata] = None
     warnings: List[str] = Field(default_factory=list)
@@ -588,6 +615,16 @@ class ImageTo3DResponseContract(BaseModel):
         if val is not True:
             raise ValueError("Provider must explicitly confirm reconstructed_from_photos=true.")
         return True
+
+    @field_validator("views_used_for_geometry")
+    @classmethod
+    def _validate_geometry_views(cls, vals: List[str]) -> List[str]:
+        return _validate_view_provenance_list(vals, field_name="views_used_for_geometry", min_count=2)
+
+    @field_validator("views_used_for_texture")
+    @classmethod
+    def _validate_texture_views(cls, vals: List[str]) -> List[str]:
+        return _validate_view_provenance_list(vals, field_name="views_used_for_texture", min_count=1)
 
 
 def _scrub_secret_text(text: str, secrets: List[str]) -> str:
@@ -680,6 +717,7 @@ class AIReconstructionAdapter:
                 by_view[vp] = im
 
         collected: List[ImageTo3DViewInput] = []
+        total_raw_bytes = 0
         for vp in STOREFRONT_RECONSTRUCTION_VIEWS:
             im = by_view.get(vp)
             if not im:
@@ -689,12 +727,33 @@ class AIReconstructionAdapter:
                 raise ImageTo3DInputError(
                     f"Storefront image file for '{vp}' is missing on private storage; re-upload before reconstruction."
                 )
-            with open(local_path, "rb") as f:
-                raw_bytes = f.read()
-            if len(raw_bytes) < 64 or len(raw_bytes) > 25 * 1024 * 1024:
+            file_size = os.path.getsize(local_path)
+            if file_size < 64 or file_size > _MAX_SINGLE_IMAGE_BYTES:
                 raise ImageTo3DInputError(
-                    f"Storefront image '{vp}' byte size ({len(raw_bytes)}) is outside [64 B, 25 MiB] bounds."
+                    f"Storefront image '{vp}' byte size ({file_size}) is outside [64 B, {_MAX_SINGLE_IMAGE_BYTES // (1024 * 1024)} MiB] bounds; resize or replace view '{vp}'."
                 )
+            total_raw_bytes += file_size
+            if total_raw_bytes > _MAX_TOTAL_REQUEST_IMAGE_BYTES:
+                raise ImageTo3DInputError(
+                    f"Aggregate storefront photo size ({total_raw_bytes} B) exceeds {_MAX_TOTAL_REQUEST_IMAGE_BYTES // (1024 * 1024)} MiB per-request limit; compress uploaded images before retrying."
+                )
+            with open(local_path, "rb") as f:
+                raw_bytes = f.read(_MAX_SINGLE_IMAGE_BYTES + 1)
+            if len(raw_bytes) > _MAX_SINGLE_IMAGE_BYTES:
+                raise ImageTo3DInputError(
+                    f"Storefront image '{vp}' exceeded {_MAX_SINGLE_IMAGE_BYTES // (1024 * 1024)} MiB per-image limit."
+                )
+            try:
+                with Image.open(io.BytesIO(raw_bytes)) as img_probe:
+                    img_probe.verify()
+                with Image.open(io.BytesIO(raw_bytes)) as img_dim:
+                    w, h = img_dim.size
+                if w < 16 or h < 16:
+                    raise ValueError(f"dimensions {w}x{h} below 16x16 minimum")
+            except (UnidentifiedImageError, Exception) as exc:
+                raise ImageTo3DInputError(
+                    f"Storefront '{vp}' image is unreadable or unusable ({exc}); replace or remove view '{vp}' before multi-view reconstruction."
+                ) from exc
             sha256 = hashlib.sha256(raw_bytes).hexdigest().lower()
             declared_sha = str(im.get("sha256") or "").strip().lower()
             if declared_sha and _HEX64_RE.match(declared_sha) and declared_sha != sha256:
@@ -841,6 +900,12 @@ class AIReconstructionAdapter:
             options=options or {},
         )
 
+        req_bytes = json.dumps(req_contract.model_dump(), separators=(",", ":")).encode("utf-8")
+        if len(req_bytes) > _MAX_REQUEST_JSON_BYTES:
+            raise ImageTo3DInputError(
+                f"Serialized Image-to-3D request payload ({len(req_bytes)} B) exceeds {_MAX_REQUEST_JSON_BYTES // (1024 * 1024)} MiB safety limit."
+            )
+
         headers = {
             "Authorization": f"Bearer {api_key}",
             "Content-Type": "application/json",
@@ -849,12 +914,41 @@ class AIReconstructionAdapter:
             "X-WearWise-Request-Id": req_contract.request_id,
         }
 
+        resp_chunks: List[bytes] = []
+        resp_total_bytes = 0
         try:
             client_kwargs: Dict[str, Any] = {"timeout": timeout_sec}
             if transport is not None:
                 client_kwargs["transport"] = transport
             with httpx.Client(**client_kwargs) as client:
-                resp = client.post(endpoint, json=req_contract.model_dump(), headers=headers)
+                with client.stream("POST", endpoint, content=req_bytes, headers=headers) as resp:
+                    if resp.status_code >= 400:
+                        raise ImageTo3DProviderError(
+                            f"Configured Image-to-3D provider returned HTTP {resp.status_code}.",
+                            code="IMAGE_TO_3D_UPSTREAM_HTTP_ERROR",
+                            status_code=502,
+                        )
+                    content_length_hdr = resp.headers.get("Content-Length")
+                    if content_length_hdr and str(content_length_hdr).isdigit():
+                        if int(content_length_hdr) > _MAX_RESPONSE_BODY_BYTES:
+                            raise ImageTo3DProviderError(
+                                f"Configured Image-to-3D provider response exceeds {_MAX_RESPONSE_BODY_BYTES // (1024 * 1024)} MiB safety limit.",
+                                code="IMAGE_TO_3D_RESPONSE_TOO_LARGE",
+                                status_code=422,
+                            )
+                    for chunk in resp.iter_bytes(chunk_size=65536):
+                        if not chunk:
+                            continue
+                        resp_total_bytes += len(chunk)
+                        if resp_total_bytes > _MAX_RESPONSE_BODY_BYTES:
+                            raise ImageTo3DProviderError(
+                                f"Configured Image-to-3D provider response exceeded {_MAX_RESPONSE_BODY_BYTES // (1024 * 1024)} MiB safety limit.",
+                                code="IMAGE_TO_3D_RESPONSE_TOO_LARGE",
+                                status_code=422,
+                            )
+                        resp_chunks.append(chunk)
+        except ImageTo3DProviderError:
+            raise
         except httpx.TimeoutException as exc:
             raise ImageTo3DProviderError(
                 f"Configured Image-to-3D provider timed out after {timeout_sec:.0f}s.",
@@ -868,15 +962,8 @@ class AIReconstructionAdapter:
                 status_code=502,
             ) from exc
 
-        if resp.status_code >= 400:
-            raise ImageTo3DProviderError(
-                f"Configured Image-to-3D provider returned HTTP {resp.status_code}.",
-                code="IMAGE_TO_3D_UPSTREAM_HTTP_ERROR",
-                status_code=502,
-            )
-
         try:
-            raw_json = resp.json()
+            raw_json = json.loads(b"".join(resp_chunks).decode("utf-8"))
             parsed = ImageTo3DResponseContract.model_validate(raw_json)
         except Exception as exc:
             safe_detail = _scrub_secret_text(str(exc), [endpoint, api_key])
@@ -897,6 +984,15 @@ class AIReconstructionAdapter:
                 status_code=422,
             )
 
+        missing_geom_views = [v for v in submitted_views if v not in set(parsed.views_used_for_geometry)]
+        if missing_geom_views:
+            raise ImageTo3DProviderError(
+                f"Provider omitted submitted storefront view(s) from 3D geometry reconstruction: {missing_geom_views}. "
+                "Multi-view reconstruction requires every submitted storefront angle; remove or replace any unusable view before retrying.",
+                code="IMAGE_TO_3D_INCOMPLETE_VIEWS",
+                status_code=422,
+            )
+
         missing_sizes = [sz for sz in req_sizes if sz not in parsed.size_variants]
         if missing_sizes:
             raise ImageTo3DProviderError(
@@ -905,7 +1001,16 @@ class AIReconstructionAdapter:
                 status_code=422,
             )
 
+        declared_total_glb = sum(parsed.size_variants[sz].byte_length for sz in req_sizes)
+        if declared_total_glb > _MAX_TOTAL_GLB_BYTES:
+            raise ImageTo3DProviderError(
+                f"Aggregate reconstructed GLB payload ({declared_total_glb} B) exceeds {_MAX_TOTAL_GLB_BYTES // (1024 * 1024)} MiB limit.",
+                code="IMAGE_TO_3D_PAYLOAD_TOO_LARGE",
+                status_code=422,
+            )
+
         validated_variants: Dict[str, Dict[str, Any]] = {}
+        actual_total_glb = 0
         for sz in req_sizes:
             art = parsed.size_variants[sz]
             try:
@@ -916,6 +1021,13 @@ class AIReconstructionAdapter:
                     code="IMAGE_TO_3D_INVALID_GLB",
                     status_code=422,
                 ) from exc
+            actual_total_glb += len(glb_bytes)
+            if actual_total_glb > _MAX_TOTAL_GLB_BYTES:
+                raise ImageTo3DProviderError(
+                    f"Decoded aggregate GLB payload exceeds {_MAX_TOTAL_GLB_BYTES // (1024 * 1024)} MiB limit.",
+                    code="IMAGE_TO_3D_PAYLOAD_TOO_LARGE",
+                    status_code=422,
+                )
             stats = cls.validate_glb_bytes(
                 glb_bytes,
                 expected_sha256=art.sha256,

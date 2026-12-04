@@ -121,6 +121,7 @@ export default function MerchantGarmentStudio({ embedded = false } = {}) {
   // Step 3: Pattern & Construction
   const [patternMethodTab, setPatternMethodTab] = useState('guided'); // 'guided', 'cad', 'ai'
   const [imageTo3DCapability, setImageTo3DCapability] = useState({ configured: false, provider_mode: 'unconfigured' });
+  const [methodCAcknowledged, setMethodCAcknowledged] = useState(false);
   const [patternSpec, _setPatternSpecState] = useState({
     pattern_mode: 'parametric',
     construction_type: 'boxy_drop_shoulder',
@@ -236,6 +237,7 @@ export default function MerchantGarmentStudio({ embedded = false } = {}) {
   const applyGarmentDoc = (g) => {
     if (!g) return;
     setGarmentId(g.id);
+    setMethodCAcknowledged(false);
     setGarmentData(g);
     setPrototypeMeta(null);
     setPrototypeError(null);
@@ -336,6 +338,7 @@ export default function MerchantGarmentStudio({ embedded = false } = {}) {
 
   const handleStartNewDraft = () => {
     setGarmentId('');
+    setMethodCAcknowledged(false);
     setGarmentData(null);
     setPrototypeMeta(null);
     setPrototypeError(null);
@@ -478,10 +481,18 @@ export default function MerchantGarmentStudio({ embedded = false } = {}) {
       showFeedback('Save product identity and upload storefront viewpoint photos first.', true);
       return;
     }
+    if (!methodCAcknowledged) {
+      showFeedback('Please acknowledge transmitting eligible storefront photos and garment measurements before running Method C.', true);
+      return;
+    }
     setLoading(true);
     try {
-      const resp = await requestAIRepairPattern(garmentId, { adapter: 'SwiftTailorAdapter' });
+      const resp = await requestAIRepairPattern(garmentId, {
+        adapter: 'SwiftTailorAdapter',
+        confirm_external_transmission: true,
+      });
       applyGarmentDoc(resp.garment);
+      setMethodCAcknowledged(false);
       const views = (resp.reconstruction?.views_used_for_geometry || []).join(', ');
       showFeedback(`Method C: Multi-view 3D reconstruction staged (${views || 'storefront views'}). Proceed to Step 6 to compile QA.`);
       setActiveStep(4);
@@ -1176,7 +1187,11 @@ export default function MerchantGarmentStudio({ embedded = false } = {}) {
                 onClick={() => setPatternMethodTab('ai')}
               >
                 <div className="method-tab-title">METHOD C: IMAGE TEXTURE &amp; 3D STATUS</div>
-                <div className="method-tab-sub">Texture Extraction vs. Unconfigured Photo-to-CAD</div>
+                <div className="method-tab-sub">
+                  {imageTo3DCapability?.configured
+                    ? 'Configured Multi-View Provider (Explicit Consent)'
+                    : 'Texture Extraction vs. Unconfigured Photo-to-CAD'}
+                </div>
               </button>
             </div>
 
@@ -1292,6 +1307,7 @@ export default function MerchantGarmentStudio({ embedded = false } = {}) {
               imageTo3DCapability?.configured ? (
                 <div className="method-content-box" data-testid="method-c-configured-panel">
                   <div
+                    data-testid="method-c-transmission-notice"
                     style={{
                       padding: '12px 14px',
                       borderRadius: '8px',
@@ -1300,15 +1316,38 @@ export default function MerchantGarmentStudio({ embedded = false } = {}) {
                       color: '#0c4a6e',
                       fontSize: '13px',
                       lineHeight: 1.55,
-                      marginBottom: '14px',
+                      marginBottom: '12px',
                     }}
                   >
-                    <strong>Multi-View Photo-to-3D Provider Configured:</strong> WearWise will submit only storefront-eligible views (<code>front</code>, <code>back</code>, <code>left_side</code>, <code>right_side</code> with role <code>storefront_gallery</code> or <code>both</code>) plus Step 4/5 specifications. Private <code>technical_reference</code>-only uploads are never transmitted.
+                    <strong>External Transmission Notice (Method C Configured):</strong> Running this step sends this garment&apos;s eligible storefront photos (<code>front</code>, <code>back</code>, <code>left_side</code>, <code>right_side</code> with role <code>storefront_gallery</code> or <code>both</code>), Step 4 finished measurements, and Step 5 fabric specs to the configured Image-to-3D reconstruction endpoint. Private <code>technical_reference</code>-only uploads remain strictly excluded and are never sent. All submitted storefront angles must be incorporated into the reconstructed 3D output.
                   </div>
+                  <label
+                    style={{
+                      display: 'flex',
+                      alignItems: 'flex-start',
+                      gap: '8px',
+                      fontSize: '13px',
+                      color: '#1e293b',
+                      marginBottom: '14px',
+                      cursor: 'pointer',
+                    }}
+                  >
+                    <input
+                      type="checkbox"
+                      data-testid="method-c-transmission-ack"
+                      checked={methodCAcknowledged}
+                      onChange={(e) => setMethodCAcknowledged(e.target.checked)}
+                      style={{ marginTop: '3px' }}
+                    />
+                    <span>
+                      I acknowledge and authorize sending eligible storefront photos and garment measurements to the configured Image-to-3D endpoint for this reconstruction run.
+                    </span>
+                  </label>
                   <button
                     type="button"
+                    data-testid="method-c-reconstruct-btn"
                     className="btn-primary-merchant"
-                    disabled={loading || !garmentId}
+                    disabled={loading || !garmentId || !methodCAcknowledged}
                     onClick={handleTriggerAIReconstruction}
                   >
                     <Sparkles size={16} /> RECONSTRUCT 3D FROM STOREFRONT VIEWS
@@ -1951,6 +1990,18 @@ export default function MerchantGarmentStudio({ embedded = false } = {}) {
                                   ? texProv.source_images_used.map((s) => `${s.viewpoint} (${s.role})`).join(', ')
                                   : `None (${texProv.color_variant_used || 'procedural swatch fallback'})`}
                               </div>
+                              {texProv.views_used_for_geometry?.length > 0 && (
+                                <div data-testid="reconstructed-view-usage">
+                                  <strong>Reconstructed Geometry Views:</strong>{' '}
+                                  <code>{texProv.views_used_for_geometry.join(', ')}</code>
+                                  {texProv.views_used_for_texture?.length > 0 && (
+                                    <span>
+                                      {' '}· <strong>Texture Views:</strong>{' '}
+                                      <code>{texProv.views_used_for_texture.join(', ')}</code>
+                                    </span>
+                                  )}
+                                </div>
+                              )}
                               {texProv.panel_provenance && Object.keys(texProv.panel_provenance).length > 0 && (
                                 <div data-testid="panel-provenance-list" style={{ marginTop: '4px' }}>
                                   <strong>Per-Panel Map:</strong>

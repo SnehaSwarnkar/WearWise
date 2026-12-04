@@ -370,13 +370,27 @@ def stage_ai_reconstruction_artifacts(
     *,
     adapter_name: str = "SwiftTailorAdapter",
     options: Optional[Dict[str, Any]] = None,
+    confirm_external_transmission: bool = False,
     transport: Optional[Any] = None,
 ) -> Dict[str, Any]:
     """
-    Calls the configured external/self-hosted image-to-3D provider with storefront views ONLY,
-    strictly validates returned GLB payloads, and persists revision-neutral staging artifacts.
+    Calls the configured external/self-hosted image-to-3D provider with storefront views ONLY
+    after verifying explicit seller consent, strictly validates returned GLB payloads and
+    full multi-view provenance, and persists revision-neutral staging artifacts.
     """
     ensure_garment_indexes()
+    if not AIReconstructionAdapter.get_provider_status()["configured"]:
+        raise ImageTo3DUnconfiguredError(
+            "IMAGE_TO_3D_UNAVAILABLE: No active image-to-3D pattern reconstruction provider is supported "
+            "in this environment. Use Method B (parametric pattern and measurements) for 3D geometry."
+        )
+    if not confirm_external_transmission:
+        raise ImageTo3DInputError(
+            "Explicit seller acknowledgement required before sending eligible storefront photos and "
+            "garment measurements to the configured Image-to-3D endpoint.",
+            code="IMAGE_TO_3D_CONSENT_REQUIRED",
+        )
+
     garment_id = garment_doc["id"]
     sku = garment_doc.get("sku", "UNKNOWN")
     available_sizes = garment_doc.get("available_sizes", ["S", "M", "L"])
@@ -429,6 +443,9 @@ def stage_ai_reconstruction_artifacts(
         "provider_name": result["provider_name"],
         "model_version": result["model_version"],
         "reconstructed_from_photos": True,
+        "transmission_acknowledged": True,
+        "transmission_acknowledged_by": brand_id,
+        "transmission_acknowledged_at": now,
         "views_submitted": result["views_submitted"],
         "views_used_for_geometry": result["views_used_for_geometry"],
         "views_used_for_texture": result["views_used_for_texture"],
@@ -491,6 +508,7 @@ def execute_generation_pipeline(
     garment_doc: Dict[str, Any],
     brand_id: str,
     force: bool = False,
+    confirm_external_transmission: bool = False,
     transport: Optional[Any] = None,
 ) -> Dict[str, Any]:
     """
@@ -578,6 +596,12 @@ def execute_generation_pipeline(
 
             staged_data = None if force else _load_valid_staged_reconstruction(garment_doc, available_sizes)
             if staged_data is None:
+                if not confirm_external_transmission:
+                    raise ImageTo3DInputError(
+                        "Explicit seller acknowledgement required before sending storefront photos and garment measurements "
+                        "to the configured Image-to-3D endpoint.",
+                        code="IMAGE_TO_3D_CONSENT_REQUIRED",
+                    )
                 live_res = AIReconstructionAdapter.request_reconstruction(
                     adapter_name=pattern_cfg.get("adapter", "SwiftTailorAdapter"),
                     image_records=garment_doc.get("images_meta", []),
@@ -594,6 +618,9 @@ def execute_generation_pipeline(
                     "provider_name": live_res["provider_name"],
                     "model_version": live_res["model_version"],
                     "schema_version": live_res["schema_version"],
+                    "transmission_acknowledged": True,
+                    "transmission_acknowledged_by": brand_id,
+                    "transmission_acknowledged_at": now,
                     "views_submitted": live_res["views_submitted"],
                     "views_used_for_geometry": live_res["views_used_for_geometry"],
                     "views_used_for_texture": live_res["views_used_for_texture"],
@@ -645,6 +672,9 @@ def execute_generation_pipeline(
                 "reconstruction_provider": provider_name,
                 "reconstruction_model_version": model_version,
                 "reconstruction_schema": staged_data.get("schema_version", "wearwise.image_to_3d.v1"),
+                "transmission_acknowledged": bool(staged_data.get("transmission_acknowledged", True)),
+                "transmission_acknowledged_at": staged_data.get("transmission_acknowledged_at"),
+                "transmission_acknowledged_by": staged_data.get("transmission_acknowledged_by"),
                 "graphics_and_layout_reconstructed": True,
                 "uv_layout_mode": "provider_reconstructed_uv",
                 "uv_layout_shared_torso_sleeves": False,

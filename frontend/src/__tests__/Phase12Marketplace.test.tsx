@@ -280,4 +280,78 @@ describe('Phase 12.1 Dual-Mode Virtual Try-On Marketplace', () => {
     fireEvent.click(screen.getByTestId('seller-mode-IMAGE_ONLY'));
     expect(screen.getByTestId('seller-mode-IMAGE_ONLY').textContent).toContain('✓');
   });
+
+  it('requires explicit seller acknowledgement before submitting Method C when provider is configured', async () => {
+    const fetchMock = vi.fn().mockImplementation((url: string) => {
+      if (url.includes('/capabilities/image-to-3d')) {
+        return Promise.resolve({
+          ok: true,
+          json: async () => ({ configured: true, provider_mode: 'external_http' }),
+        });
+      }
+      if (url.includes('/presets/fabrics')) {
+        return Promise.resolve({ ok: true, json: async () => ({ presets: [] }) });
+      }
+      if (url.endsWith('/pattern/ai-reconstruct')) {
+        return Promise.resolve({
+          ok: true,
+          json: async () => ({
+            garment: { id: 'g-i23d', sku: 'TSH-TEST-1', name: 'Test Tee', pattern: { pattern_mode: 'ai_reconstructed' } },
+            reconstruction: { views_used_for_geometry: ['front', 'back'] },
+          }),
+        });
+      }
+      if (url.endsWith('/revisions')) {
+        return Promise.resolve({ ok: true, json: async () => ({ revisions: [] }) });
+      }
+      if (url.includes('/api/v1/merchant/garments')) {
+        return Promise.resolve({
+          ok: true,
+          json: async () => [{ id: 'g-i23d', sku: 'TSH-TEST-1', name: 'Test Tee', status: 'draft' }],
+        });
+      }
+      return Promise.resolve({ ok: true, json: async () => ({}) });
+    });
+    globalThis.fetch = fetchMock as any;
+
+    render(
+      <MemoryRouter initialEntries={['/merchant-studio']}>
+        <BodyEngineAuthProvider>
+          <StoreAuthProvider>
+            <MerchantGarmentStudio />
+          </StoreAuthProvider>
+        </BodyEngineAuthProvider>
+      </MemoryRouter>
+    );
+
+    await waitFor(() => {
+      expect(fetchMock).toHaveBeenCalledWith(expect.stringContaining('/capabilities/image-to-3d'), expect.anything());
+    });
+
+    // Navigate to Step 3 and switch to Method C
+    fireEvent.click(screen.getByText(/Choose garment style/i));
+    fireEvent.click(screen.getByText(/METHOD C:/i));
+
+    const notice = await screen.findByTestId('method-c-transmission-notice');
+    expect(notice.textContent).toContain('storefront photos');
+    const ackCheckbox = screen.getByTestId('method-c-transmission-ack') as HTMLInputElement;
+    const submitBtn = screen.getByTestId('method-c-reconstruct-btn') as HTMLButtonElement;
+
+    expect(ackCheckbox.checked).toBe(false);
+    expect(submitBtn.disabled).toBe(true);
+
+    fireEvent.click(ackCheckbox);
+    expect(submitBtn.disabled).toBe(false);
+    fireEvent.click(submitBtn);
+
+    await waitFor(() => {
+      expect(fetchMock).toHaveBeenCalledWith(
+        expect.stringContaining('/pattern/ai-reconstruct'),
+        expect.objectContaining({
+          method: 'POST',
+          body: expect.stringContaining('"confirm_external_transmission":true'),
+        })
+      );
+    });
+  });
 });

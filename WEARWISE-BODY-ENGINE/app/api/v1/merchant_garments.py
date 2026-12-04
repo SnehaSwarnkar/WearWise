@@ -236,6 +236,10 @@ class GuidedPatternPayload(BaseModel):
 
 class AIReconstructionPayload(BaseModel):
     adapter: str = Field("SwiftTailorAdapter", example="SwiftTailorAdapter")
+    confirm_external_transmission: bool = Field(
+        False,
+        description="Explicit seller acknowledgement that storefront photos and measurements may be sent to the configured Image-to-3D endpoint.",
+    )
     options: Optional[Dict[str, Any]] = None
 
 
@@ -875,6 +879,7 @@ def ai_reconstruct_pattern(
             garment_doc=garment,
             brand_id=str(auth_brand_id),
             adapter_name=payload.adapter,
+            confirm_external_transmission=payload.confirm_external_transmission,
             options=payload.options,
         )
     except ImageTo3DUnconfiguredError:
@@ -888,7 +893,7 @@ def ai_reconstruct_pattern(
     except ImageTo3DInputError as exc:
         raise HTTPException(
             status_code=400,
-            detail={"code": "IMAGE_TO_3D_INPUT_ERROR", "message": str(exc)},
+            detail={"code": getattr(exc, "code", "IMAGE_TO_3D_INPUT_ERROR"), "message": str(exc)},
         )
     except ImageTo3DProviderError as exc:
         raise HTTPException(
@@ -1007,6 +1012,7 @@ def prepare_image_tryon(
 def generate_3d_digital_garment(
     garment_id: str,
     force: bool = Query(False),
+    confirm_external_transmission: bool = Query(False),
     auth_brand_id: uuid.UUID = Depends(get_current_brand_id),
 ):
     """
@@ -1015,7 +1021,12 @@ def generate_3d_digital_garment(
     """
     garment = _require_owned_garment(garment_id, auth_brand_id)
     try:
-        return execute_generation_pipeline(garment, str(auth_brand_id), force=force)
+        return execute_generation_pipeline(
+            garment,
+            str(auth_brand_id),
+            force=force,
+            confirm_external_transmission=confirm_external_transmission,
+        )
     except ImageTo3DUnconfiguredError as exc:
         raise HTTPException(
             status_code=501,
@@ -1024,7 +1035,7 @@ def generate_3d_digital_garment(
     except ImageTo3DInputError as exc:
         raise HTTPException(
             status_code=400,
-            detail={"code": "IMAGE_TO_3D_INPUT_ERROR", "message": str(exc)},
+            detail={"code": getattr(exc, "code", "IMAGE_TO_3D_INPUT_ERROR"), "message": str(exc)},
         )
     except ImageTo3DProviderError as exc:
         raise HTTPException(
@@ -1230,6 +1241,11 @@ def _sanitize_shopper_texture_provenance(raw_prov: Optional[Dict[str, Any]]) -> 
     if sanitized["geometry_reconstructed_from_photos"]:
         sanitized["reconstruction_provider"] = raw_prov.get("reconstruction_provider")
         sanitized["reconstruction_model_version"] = raw_prov.get("reconstruction_model_version")
+        sanitized["views_submitted"] = [
+            {"viewpoint": s.get("viewpoint"), "role": s.get("role")}
+            for s in (raw_prov.get("source_images_used") or [])
+            if isinstance(s, dict)
+        ]
         sanitized["views_used_for_geometry"] = list(raw_prov.get("views_used_for_geometry") or [])
         sanitized["views_used_for_texture"] = list(raw_prov.get("views_used_for_texture") or [])
     return sanitized

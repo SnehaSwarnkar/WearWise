@@ -576,6 +576,16 @@ def test_image_to_3d_provider_seam_fail_closed_and_mock_lifecycle(monkeypatch, t
                 "size_variants": {},
             }
             return httpx.Response(200, json=payload)
+        if mode_state["mode"] == "front_only_geom":
+            geom_views = ["front"]
+        elif mode_state["mode"] == "omitted_side_geom":
+            geom_views = ["front", "back"]
+        elif mode_state["mode"] == "dup_geom":
+            geom_views = ["front", "front", "back", "left_side"]
+        elif mode_state["mode"] == "unknown_geom":
+            geom_views = ["front", "back", "left_side", "construction"]
+        else:
+            geom_views = ["front", "back", "left_side", "right_side"]
 
         variants = {}
         for sz in body["available_sizes"]:
@@ -594,7 +604,7 @@ def test_image_to_3d_provider_seam_fail_closed_and_mock_lifecycle(monkeypatch, t
                 "provider_name": "MockMultiView3D",
                 "model_version": "v1.4.2",
                 "reconstructed_from_photos": True,
-                "views_used_for_geometry": ["front", "back", "left_side", "right_side"],
+                "views_used_for_geometry": geom_views,
                 "views_used_for_texture": ["front", "back"],
                 "size_variants": variants,
             },
@@ -610,11 +620,21 @@ def test_image_to_3d_provider_seam_fail_closed_and_mock_lifecycle(monkeypatch, t
 
     monkeypatch.setattr(pe_mod.httpx, "Client", PatchedClient)
 
-    # 3. Trigger /pattern/ai-reconstruct and verify only storefront views (zero technical_reference) were sent.
-    rec_res = client.post(
+    # 3a. Configured provider must require explicit seller acknowledgement before making any external call.
+    no_consent = client.post(
         f"/api/v1/merchant/garments/{gid}/pattern/ai-reconstruct",
         headers=hdr_a,
         json={"adapter": "SwiftTailorAdapter"},
+    )
+    assert no_consent.status_code == 400
+    assert no_consent.json()["error"]["code"] == "IMAGE_TO_3D_CONSENT_REQUIRED"
+    assert len(seen_requests) == 0
+
+    # 3b. Trigger /pattern/ai-reconstruct with explicit consent and verify storefront-only views were sent.
+    rec_res = client.post(
+        f"/api/v1/merchant/garments/{gid}/pattern/ai-reconstruct",
+        headers=hdr_a,
+        json={"adapter": "SwiftTailorAdapter", "confirm_external_transmission": True},
     )
     assert rec_res.status_code == 200, rec_res.text
     assert len(seen_requests) == 1
@@ -632,10 +652,20 @@ def test_image_to_3d_provider_seam_fail_closed_and_mock_lifecycle(monkeypatch, t
     assert gdata["qa_report"]["overall_status"] == "PASSED"
     assert gdata["texture_provenance"]["geometry_source"] == "image_to_3d_provider"
     assert gdata["texture_provenance"]["geometry_reconstructed_from_photos"] is True
+    assert gdata["texture_provenance"]["transmission_acknowledged"] is True
     assert gdata["texture_provenance"]["reconstruction_provider"] == "MockMultiView3D"
+    assert gdata["texture_provenance"]["views_used_for_geometry"] == ["front", "back", "left_side", "right_side"]
+    assert gdata["texture_provenance"]["views_used_for_texture"] == ["front", "back"]
+    assert [s["viewpoint"] for s in gdata["texture_provenance"]["source_images_used"]] == ["front", "back", "left_side", "right_side"]
     assert len(gdata["texture_provenance"]["excluded_technical_only_images"]) == 1
     assert secret_endpoint not in json.dumps(gdata)
     assert secret_token not in json.dumps(gdata)
+
+    rev1_saved = find_doc(ls_mod.COLL_REVISIONS, {"garment_id": gid, "revision": 1})
+    assert rev1_saved is not None
+    assert [s["viewpoint"] for s in rev1_saved["texture_provenance"]["source_images_used"]] == ["front", "back", "left_side", "right_side"]
+    assert rev1_saved["texture_provenance"]["views_used_for_geometry"] == ["front", "back", "left_side", "right_side"]
+    assert rev1_saved["texture_provenance"]["views_used_for_texture"] == ["front", "back"]
 
     app_res = client.post(
         f"/api/v1/merchant/garments/{gid}/approve",
@@ -657,7 +687,9 @@ def test_image_to_3d_provider_seam_fail_closed_and_mock_lifecycle(monkeypatch, t
     assert sdata["sha256"] == hashlib.sha256(glb_by_size["L"]).hexdigest()
     assert sdata["texture_provenance"]["geometry_reconstructed_from_photos"] is True
     assert sdata["texture_provenance"]["geometry_source"] == "image_to_3d_provider"
+    assert [s["viewpoint"] for s in sdata["texture_provenance"]["views_submitted"]] == ["front", "back", "left_side", "right_side"]
     assert sdata["texture_provenance"]["views_used_for_geometry"] == ["front", "back", "left_side", "right_side"]
+    assert sdata["texture_provenance"]["views_used_for_texture"] == ["front", "back"]
     assert sdata["texture_provenance"]["excluded_technical_count"] == 1
     assert "prototype-preview" not in sdata["asset_url"]
 
@@ -665,17 +697,26 @@ def test_image_to_3d_provider_seam_fail_closed_and_mock_lifecycle(monkeypatch, t
     assert shopper_bin.status_code == 200
     assert shopper_bin.content == glb_by_size["L"]
 
-    # 5. Provider error / invalid GLB / checksum / timeout / false flag must fail visibly without fallback or secret leaks.
+    # Force live generation without confirm_external_transmission also fails closed.
+    gen_no_consent = client.post(f"/api/v1/merchant/garments/{gid}/generate?force=true", headers=hdr_a)
+    assert gen_no_consent.status_code == 400
+    assert gen_no_consent.json()["error"]["code"] == "IMAGE_TO_3D_CONSENT_REQUIRED"
+
+    # 5. Provider error / partial-view / duplicate / unknown / invalid GLB / checksum / timeout / false flag must fail visibly.
     for failure_mode, expected_status, expected_code in [
         ("bad_checksum", 422, "IMAGE_TO_3D_CHECKSUM_MISMATCH"),
         ("bad_glb", 422, "IMAGE_TO_3D_INVALID_GLB"),
         ("http_500", 502, "IMAGE_TO_3D_UPSTREAM_HTTP_ERROR"),
         ("timeout", 504, "IMAGE_TO_3D_TIMEOUT"),
         ("false_flag", 422, "IMAGE_TO_3D_SCHEMA_ERROR"),
+        ("front_only_geom", 422, "IMAGE_TO_3D_SCHEMA_ERROR"),
+        ("omitted_side_geom", 422, "IMAGE_TO_3D_INCOMPLETE_VIEWS"),
+        ("dup_geom", 422, "IMAGE_TO_3D_SCHEMA_ERROR"),
+        ("unknown_geom", 422, "IMAGE_TO_3D_SCHEMA_ERROR"),
     ]:
         mode_state["mode"] = failure_mode
         fail_res = client.post(
-            f"/api/v1/merchant/garments/{gid}/generate?force=true",
+            f"/api/v1/merchant/garments/{gid}/generate?force=true&confirm_external_transmission=true",
             headers=hdr_a,
         )
         assert fail_res.status_code == expected_status, f"{failure_mode}: {fail_res.text}"
@@ -684,7 +725,38 @@ def test_image_to_3d_provider_seam_fail_closed_and_mock_lifecycle(monkeypatch, t
         assert secret_token not in fail_res.text
 
     failed_jobs = [j for j in store[ls_mod.COLL_JOBS] if j["status"] == "FAILED"]
-    assert len(failed_jobs) == 5
+    assert len(failed_jobs) == 10
+
+    # 6. Aggregate request / streamed response / aggregate GLB payload bounds fail cleanly without secret leakage.
+    mode_state["mode"] = "ok"
+    with monkeypatch.context() as mp:
+        mp.setattr(pe_mod, "_MAX_RESPONSE_BODY_BYTES", 512)
+        too_big_resp = client.post(
+            f"/api/v1/merchant/garments/{gid}/generate?force=true&confirm_external_transmission=true",
+            headers=hdr_a,
+        )
+        assert too_big_resp.status_code == 422
+        assert too_big_resp.json()["error"]["code"] == "IMAGE_TO_3D_RESPONSE_TOO_LARGE"
+        assert secret_endpoint not in too_big_resp.text
+
+    with monkeypatch.context() as mp:
+        mp.setattr(pe_mod, "_MAX_TOTAL_GLB_BYTES", 2048)
+        too_big_glb = client.post(
+            f"/api/v1/merchant/garments/{gid}/generate?force=true&confirm_external_transmission=true",
+            headers=hdr_a,
+        )
+        assert too_big_glb.status_code == 422
+        assert too_big_glb.json()["error"]["code"] == "IMAGE_TO_3D_PAYLOAD_TOO_LARGE"
+
+    with monkeypatch.context() as mp:
+        mp.setattr(pe_mod, "_MAX_TOTAL_REQUEST_IMAGE_BYTES", 100)
+        too_big_req = client.post(
+            f"/api/v1/merchant/garments/{gid}/pattern/ai-reconstruct",
+            headers=hdr_a,
+            json={"adapter": "SwiftTailorAdapter", "confirm_external_transmission": True},
+        )
+        assert too_big_req.status_code == 400
+        assert too_big_req.json()["error"]["code"] == "IMAGE_TO_3D_INPUT_ERROR"
 
     # Unconfiguring credentials later must also fail closed on /generate without falling back to parametric tee.
     monkeypatch.delenv("WEARWISE_IMAGE_TO_3D_ENDPOINT", raising=False)
@@ -693,7 +765,7 @@ def test_image_to_3d_provider_seam_fail_closed_and_mock_lifecycle(monkeypatch, t
     assert unconf_gen.status_code == 501
     assert unconf_gen.json()["error"]["code"] == "IMAGE_TO_3D_UNAVAILABLE"
 
-    # Configured provider must reject technical_reference-only uploads with 400 without calling provider.
+    # Configured provider must reject technical_reference-only uploads and unreadable/corrupt storefront views with 400.
     monkeypatch.setenv("WEARWISE_IMAGE_TO_3D_ENDPOINT", secret_endpoint)
     monkeypatch.setenv("WEARWISE_IMAGE_TO_3D_API_KEY", secret_token)
     tech_only_gid = "garment-i23d-techonly"
@@ -717,8 +789,51 @@ def test_image_to_3d_provider_seam_fail_closed_and_mock_lifecycle(monkeypatch, t
     tech_res = client.post(
         f"/api/v1/merchant/garments/{tech_only_gid}/pattern/ai-reconstruct",
         headers=hdr_a,
-        json={"adapter": "SwiftTailorAdapter"},
+        json={"adapter": "SwiftTailorAdapter", "confirm_external_transmission": True},
     )
     assert tech_res.status_code == 400
     assert tech_res.json()["error"]["code"] == "IMAGE_TO_3D_INPUT_ERROR"
+    assert len(seen_requests) == calls_before
+
+    corrupt_path = uploads_dir / "corrupt_left.png"
+    corrupt_raw = b"CORRUPTED_NOT_AN_IMAGE_BYTES" * 8
+    corrupt_path.write_bytes(corrupt_raw)
+    corrupt_gid = "garment-i23d-corrupt-view"
+    corrupt_meta = [
+        (
+            {
+                **im,
+                "local_path": str(corrupt_path),
+                "sha256": hashlib.sha256(corrupt_raw).hexdigest(),
+                "size_bytes": len(corrupt_raw),
+            }
+            if im["viewpoint"] == "left_side"
+            else im
+        )
+        for im in images_meta
+    ]
+    upsert_doc(
+        mg_mod.COLL_GARMENTS,
+        {"id": corrupt_gid},
+        {
+            "id": corrupt_gid,
+            "brand_id": BRAND_A,
+            "sku": "TSH-WW-CORRUPT",
+            "name": "Corrupt Left Side",
+            "available_sizes": ["S", "M", "L"],
+            "images_meta": corrupt_meta,
+            "pattern": {"pattern_mode": "parametric"},
+            "measurements": dict(pe_mod.STANDARD_BOXY_CREW_MEASUREMENTS),
+            "fabric_properties": dict(mg_mod.FABRIC_PRESETS[0]),
+            "is_deleted": False,
+        },
+    )
+    corrupt_res = client.post(
+        f"/api/v1/merchant/garments/{corrupt_gid}/pattern/ai-reconstruct",
+        headers=hdr_a,
+        json={"adapter": "SwiftTailorAdapter", "confirm_external_transmission": True},
+    )
+    assert corrupt_res.status_code == 400
+    assert corrupt_res.json()["error"]["code"] == "IMAGE_TO_3D_INPUT_ERROR"
+    assert "left_side" in corrupt_res.json()["error"]["message"]
     assert len(seen_requests) == calls_before
