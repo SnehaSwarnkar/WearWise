@@ -80,7 +80,7 @@ export const BodyProfilePage: React.FC = () => {
       setActiveProfile(newProfile);
       setBanner({
         type: 'success',
-        message: `Body profile successfully created with canonical stature ${newProfile.stature_cm} cm (Revision 1 initialized).`,
+        message: `Body profile saved with canonical stature ${newProfile.stature_cm} cm (Revision ${newProfile.current_revision}).`,
       });
     } catch (err: any) {
       setBanner({

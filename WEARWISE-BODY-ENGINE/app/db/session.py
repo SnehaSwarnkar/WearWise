@@ -24,11 +24,12 @@ DEFAULT_DATABASE_URL = os.getenv("DATABASE_URL", f"sqlite:///{DEFAULT_DB_PATH}")
 
 @event.listens_for(Engine, "connect")
 def set_sqlite_pragma(dbapi_connection, connection_record):
-    """Enforces SQLite WAL journal mode and foreign key constraints."""
+    """Enforces SQLite WAL journal mode, foreign keys, and busy wait timeout."""
     if isinstance(dbapi_connection, sqlite3.Connection):
         cursor = dbapi_connection.cursor()
         cursor.execute("PRAGMA foreign_keys=ON")
         cursor.execute("PRAGMA journal_mode=WAL")
+        cursor.execute("PRAGMA busy_timeout=5000")
         cursor.close()
 
 
@@ -87,7 +88,9 @@ def init_db(target_engine=None):
     # If using default engine, apply Alembic migration baseline
     try:
         run_migrations(str(eng.url))
-    except Exception:
+    except Exception as exc:
+        if "uq_body_profiles_active_user_id" in str(exc) or "duplicate" in str(exc).lower():
+            raise
         # Fallback to create_all if alembic runner context is unavailable
         Base.metadata.create_all(bind=eng)
     _ensure_sqlite_columns(eng)

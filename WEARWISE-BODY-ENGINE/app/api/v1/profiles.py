@@ -6,10 +6,12 @@ Endpoint base: /api/v1
 import uuid
 from typing import Dict, Any, List
 from fastapi import APIRouter, Depends, status, Response
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.db.session import get_db
 from app.api.auth import get_current_user_id
+from app.services.errors import ConflictError
 from app.services.profile_service import ProfileService
 from app.repositories.avatar_repository import AvatarRepository
 from app.domain.entities.body import CONTROL_SAFE_RANGES
@@ -106,7 +108,11 @@ def create_profile(
         body_shape=payload.body_shape,
         age_range=payload.age_range,
     )
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        raise ConflictError("Concurrent profile creation conflict; please retry.", code="PROFILE_CONFLICT") from exc
     return _serialize_profile(profile, srv, avatar_repo)
 
 
@@ -144,6 +150,19 @@ def update_profile(
     )
     db.commit()
     return get_profile(profile_id=profile_id, user_id=user_id, db=db)
+
+
+@router.delete("/profiles/{profile_id}")
+def delete_profile(
+    profile_id: uuid.UUID,
+    user_id: uuid.UUID = Depends(get_current_user_id),
+    db: Session = Depends(get_db),
+):
+    """Soft-deletes the authenticated owner's active profile while retaining revision history."""
+    srv = ProfileService(db)
+    srv.delete_profile(profile_id, user_id)
+    db.commit()
+    return {"profile_id": str(profile_id), "deleted": True}
 
 
 @router.get("/profiles/{profile_id}/revisions")

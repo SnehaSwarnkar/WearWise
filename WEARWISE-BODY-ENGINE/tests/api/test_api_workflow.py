@@ -494,3 +494,177 @@ def test_list_read_routes_for_frontend(client):
     assert rec_list_0.status_code == 200
     assert rec_list_0.json() == []
 
+
+def test_single_primary_profile_repeat_soft_delete_and_concurrency(tmp_path):
+    """
+    Verifies database + service + API enforcement of one non-deleted profile per user_id:
+      1. Repeat sequential POST /api/v1/profiles converges onto the canonical profile_id and increments revision.
+      2. Cross-user DELETE is blocked (403 OWNERSHIP_VIOLATION).
+      3. Soft-delete marks row deleted while retaining rows & revisions, and permits creating a fresh profile.
+      4. Raw duplicate active insert hits DB IntegrityError.
+      5. Concurrent POST /api/v1/profiles race yields strictly one non-deleted row in body_profiles.
+    """
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+    from pathlib import Path
+    from alembic import command
+    from alembic.config import Config
+    from sqlalchemy import text
+    from sqlalchemy.exc import IntegrityError
+    from app.db.models import BodyProfileModel
+
+    db_file = tmp_path / "single_profile_invariant.db"
+    db_url = f"sqlite:///{db_file}"
+    alembic_ini = Path(__file__).resolve().parent.parent.parent / "alembic.ini"
+    cfg = Config(str(alembic_ini))
+    cfg.set_main_option("sqlalchemy.url", db_url)
+    command.upgrade(cfg, "head")
+
+    race_engine = create_engine(db_url, connect_args={"check_same_thread": False})
+    RaceSession = sessionmaker(autocommit=False, autoflush=False, bind=race_engine)
+
+    def override_race_db():
+        db = RaceSession()
+        try:
+            yield db
+            db.commit()
+        except Exception:
+            db.rollback()
+            raise
+        finally:
+            db.close()
+
+    app.dependency_overrides[get_db] = override_race_db
+    try:
+        local_client = TestClient(app)
+        user_a = uuid.uuid4()
+        user_b = uuid.uuid4()
+        hdr_a = {"Authorization": f"Bearer {create_token(user_a, principal_type='user')}"}
+        hdr_b = {"Authorization": f"Bearer {create_token(user_b, principal_type='user')}"}
+
+        # 1. Initial create + sequential repeat create -> same profile_id, incremented revision
+        r1 = local_client.post(
+            "/api/v1/profiles",
+            headers=hdr_a,
+            json={"presentation_gender": "masculine", "stature_cm": 176.0, "avatar_name": "Primary A"},
+        )
+        assert r1.status_code == 201
+        p1 = r1.json()
+        assert p1["current_revision"] == 1
+
+        r2 = local_client.post(
+            "/api/v1/profiles",
+            headers=hdr_a,
+            json={"presentation_gender": "masculine", "stature_cm": 179.0, "avatar_name": "Updated A"},
+        )
+        assert r2.status_code == 201
+        p2 = r2.json()
+        assert p2["profile_id"] == p1["profile_id"]
+        assert p2["current_revision"] == 2
+
+        listed = local_client.get("/api/v1/profiles", headers=hdr_a)
+        assert listed.status_code == 200
+        assert len(listed.json()) == 1
+        assert listed.json()[0]["profile_id"] == p1["profile_id"]
+
+        revs = local_client.get(f"/api/v1/profiles/{p1['profile_id']}/revisions", headers=hdr_a)
+        assert revs.status_code == 200
+        assert [rv["revision_number"] for rv in revs.json()["revisions"]] == [1, 2]
+
+        # 2. Cross-user ownership preserved on DELETE
+        forbidden_del = local_client.delete(f"/api/v1/profiles/{p1['profile_id']}", headers=hdr_b)
+        assert forbidden_del.status_code == 403
+        assert forbidden_del.json()["error"]["code"] == "OWNERSHIP_VIOLATION"
+
+        # 3. Soft-delete preserves historical row/revisions and allows fresh creation
+        del_res = local_client.delete(f"/api/v1/profiles/{p1['profile_id']}", headers=hdr_a)
+        assert del_res.status_code == 200
+        assert del_res.json()["deleted"] is True
+
+        assert local_client.get("/api/v1/profiles", headers=hdr_a).json() == []
+        assert local_client.get(f"/api/v1/profiles/{p1['profile_id']}", headers=hdr_a).status_code == 404
+
+        r3 = local_client.post(
+            "/api/v1/profiles",
+            headers=hdr_a,
+            json={"presentation_gender": "masculine", "stature_cm": 181.0, "avatar_name": "Recreated A"},
+        )
+        assert r3.status_code == 201
+        p3 = r3.json()
+        assert p3["profile_id"] != p1["profile_id"]
+        assert p3["current_revision"] == 1
+
+        # Verify historical soft-deleted row + revisions preserved alongside 1 active row
+        with race_engine.connect() as conn:
+            active_cnt = conn.execute(
+                text("SELECT COUNT(*) FROM body_profiles WHERE user_id = :uid AND is_deleted = 0"),
+                {"uid": user_a.hex},
+            ).scalar()
+            total_cnt = conn.execute(
+                text("SELECT COUNT(*) FROM body_profiles WHERE user_id = :uid"),
+                {"uid": user_a.hex},
+            ).scalar()
+            old_revs = conn.execute(
+                text("SELECT COUNT(*) FROM profile_revisions WHERE profile_id = :pid"),
+                {"pid": uuid.UUID(p1["profile_id"]).hex},
+            ).scalar()
+            assert active_cnt == 1
+            assert total_cnt == 2
+            assert old_revs == 2
+
+        # 4. Raw duplicate active insert rejected by DB partial unique index
+        dup_sess = RaceSession()
+        try:
+            dup_sess.add(
+                BodyProfileModel(
+                    user_id=user_a,
+                    current_revision=1,
+                    presentation_gender="masculine",
+                    stature_cm=Decimal("175.00"),
+                    is_deleted=False,
+                )
+            )
+            with pytest.raises(IntegrityError):
+                dup_sess.flush()
+            dup_sess.rollback()
+        finally:
+            dup_sess.close()
+
+        # 5. Concurrent POST /api/v1/profiles race for a fresh user converges or returns 409; 1 active row guaranteed
+        race_user = uuid.uuid4()
+        race_hdr = {"Authorization": f"Bearer {create_token(race_user, principal_type='user')}"}
+        barrier = threading.Barrier(4)
+
+        def _worker(idx: int):
+            c = TestClient(app)
+            barrier.wait(timeout=5.0)
+            return c.post(
+                "/api/v1/profiles",
+                headers=race_hdr,
+                json={"presentation_gender": "neutral", "stature_cm": 170.0 + idx},
+            )
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            responses = list(pool.map(_worker, range(4)))
+
+        status_codes = [r.status_code for r in responses]
+        assert all(code in (201, 409) for code in status_codes), status_codes
+        assert 201 in status_codes
+        success_ids = {r.json()["profile_id"] for r in responses if r.status_code == 201}
+        assert len(success_ids) == 1
+
+        race_listed = local_client.get("/api/v1/profiles", headers=race_hdr)
+        assert race_listed.status_code == 200
+        assert len(race_listed.json()) == 1
+        assert race_listed.json()[0]["profile_id"] == next(iter(success_ids))
+
+        with race_engine.connect() as conn:
+            race_active_cnt = conn.execute(
+                text("SELECT COUNT(*) FROM body_profiles WHERE user_id = :uid AND is_deleted = 0"),
+                {"uid": race_user.hex},
+            ).scalar()
+            assert race_active_cnt == 1
+    finally:
+        app.dependency_overrides.clear()
+        race_engine.dispose()
+

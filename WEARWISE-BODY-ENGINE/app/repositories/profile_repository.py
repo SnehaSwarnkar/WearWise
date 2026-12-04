@@ -8,6 +8,7 @@ import uuid
 from decimal import Decimal
 from typing import Optional, List, Dict, Any, Tuple
 from sqlalchemy import select, and_
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, joinedload
 
 from app.db.models import (
@@ -29,9 +30,10 @@ class ProfileRepository:
     def __init__(self, db: Session):
         self.db = db
 
-    def create_profile(
+    def _update_existing_primary_profile(
         self,
-        user_id: uuid.UUID,
+        primary: BodyProfileModel,
+        *,
         presentation_gender: str,
         stature_cm: Decimal,
         reported_weight_kg: Optional[Decimal] = None,
@@ -40,25 +42,18 @@ class ProfileRepository:
         body_shape: Optional[str] = None,
         age_range: Optional[str] = None,
     ) -> BodyProfileModel:
-        """
-        Atomically creates the user's single primary body profile (or updates the
-        existing primary profile if one already exists for this user_id, enforcing
-        one primary avatar per customer account).
-        """
-        existing_list = self.get_profiles_by_user(user_id)
-        if existing_list:
-            primary = existing_list[0]
-            primary.presentation_gender = presentation_gender
-            primary.stature_cm = stature_cm
-            if reported_weight_kg is not None:
-                primary.reported_weight_kg = reported_weight_kg
-            if avatar_name is not None:
-                primary.avatar_name = avatar_name
-            if body_shape is not None:
-                primary.body_shape = body_shape
-            if age_range is not None:
-                primary.age_range = age_range
+        primary.presentation_gender = presentation_gender
+        primary.stature_cm = stature_cm
+        if reported_weight_kg is not None:
+            primary.reported_weight_kg = reported_weight_kg
+        if avatar_name is not None:
+            primary.avatar_name = avatar_name
+        if body_shape is not None:
+            primary.body_shape = body_shape
+        if age_range is not None:
+            primary.age_range = age_range
 
+        try:
             if initial_controls:
                 self.update_controls(
                     profile_id=primary.id,
@@ -82,7 +77,41 @@ class ProfileRepository:
                     ],
                 )
             self.db.flush()
-            return self.get_profile(primary.id) or primary
+        except IntegrityError as exc:
+            self.db.rollback()
+            raise ConcurrencyError(
+                f"Concurrent update conflict on primary profile {primary.id}; retry with latest revision."
+            ) from exc
+        return self.get_profile(primary.id) or primary
+
+    def create_profile(
+        self,
+        user_id: uuid.UUID,
+        presentation_gender: str,
+        stature_cm: Decimal,
+        reported_weight_kg: Optional[Decimal] = None,
+        initial_controls: Optional[Dict[str, float]] = None,
+        avatar_name: Optional[str] = None,
+        body_shape: Optional[str] = None,
+        age_range: Optional[str] = None,
+    ) -> BodyProfileModel:
+        """
+        Atomically creates the user's single primary body profile (or converges onto
+        the existing non-deleted profile if one already exists or wins a concurrent
+        insert race via uq_body_profiles_active_user_id).
+        """
+        existing = self.get_active_profile_by_user(user_id)
+        if existing is not None:
+            return self._update_existing_primary_profile(
+                existing,
+                presentation_gender=presentation_gender,
+                stature_cm=stature_cm,
+                reported_weight_kg=reported_weight_kg,
+                initial_controls=initial_controls,
+                avatar_name=avatar_name,
+                body_shape=body_shape,
+                age_range=age_range,
+            )
 
         profile = BodyProfileModel(
             user_id=user_id,
@@ -95,50 +124,65 @@ class ProfileRepository:
             reported_weight_kg=reported_weight_kg,
             is_deleted=False,
         )
-        self.db.add(profile)
-        self.db.flush()
+        try:
+            self.db.add(profile)
+            self.db.flush()
 
-        # Initial revision
-        rev = ProfileRevisionModel(
-            profile_id=profile.id,
-            revision_number=1,
-        )
-        self.db.add(rev)
-        self.db.flush()
+            # Initial revision
+            rev = ProfileRevisionModel(
+                profile_id=profile.id,
+                revision_number=1,
+            )
+            self.db.add(rev)
+            self.db.flush()
 
-        # Canonical Stature Measurement
-        stature_meas = BodyMeasurementModel(
-            revision_id=rev.id,
-            measurement_code="stature",
-            value_cm=stature_cm,
-            unit="cm",
-            acquisition_method="user_reported",
-            validation_state="unvalidated",
-            lifecycle_status="active",
-            assessment_state="eligible",
-            landmark_convention="plantar_to_vertex_bounding_box",
-            tolerance_cm=Decimal("1.00"),
-            reliability_weight=Decimal("1.00"),
-        )
-        self.db.add(stature_meas)
+            # Canonical Stature Measurement
+            stature_meas = BodyMeasurementModel(
+                revision_id=rev.id,
+                measurement_code="stature",
+                value_cm=stature_cm,
+                unit="cm",
+                acquisition_method="user_reported",
+                validation_state="unvalidated",
+                lifecycle_status="active",
+                assessment_state="eligible",
+                landmark_convention="plantar_to_vertex_bounding_box",
+                tolerance_cm=Decimal("1.00"),
+                reliability_weight=Decimal("1.00"),
+            )
+            self.db.add(stature_meas)
 
-        # Initial Shape Controls
-        ctrls = initial_controls or {}
-        shape_ctrl = BodyShapeControlsModel(
-            revision_id=rev.id,
-            shoulder_width=Decimal(str(ctrls.get("shoulder_width", 0.50))),
-            chest_fullness=Decimal(str(ctrls.get("chest_fullness", 0.50))),
-            belly_fullness=Decimal(str(ctrls.get("belly_fullness", 0.50))),
-            waist_definition=Decimal(str(ctrls.get("waist_definition", 0.50))),
-            arm_fullness=Decimal(str(ctrls.get("arm_fullness", 0.50))),
-            hip_fullness=Decimal(str(ctrls.get("hip_fullness", 0.50))),
-            thigh_fullness=Decimal(str(ctrls.get("thigh_fullness", 0.50))),
-            calf_fullness=Decimal(str(ctrls.get("calf_fullness", 0.50))),
-        )
-        self.db.add(shape_ctrl)
-        self.db.flush()
-
-        return profile
+            # Initial Shape Controls
+            ctrls = initial_controls or {}
+            shape_ctrl = BodyShapeControlsModel(
+                revision_id=rev.id,
+                shoulder_width=Decimal(str(ctrls.get("shoulder_width", 0.50))),
+                chest_fullness=Decimal(str(ctrls.get("chest_fullness", 0.50))),
+                belly_fullness=Decimal(str(ctrls.get("belly_fullness", 0.50))),
+                waist_definition=Decimal(str(ctrls.get("waist_definition", 0.50))),
+                arm_fullness=Decimal(str(ctrls.get("arm_fullness", 0.50))),
+                hip_fullness=Decimal(str(ctrls.get("hip_fullness", 0.50))),
+                thigh_fullness=Decimal(str(ctrls.get("thigh_fullness", 0.50))),
+                calf_fullness=Decimal(str(ctrls.get("calf_fullness", 0.50))),
+            )
+            self.db.add(shape_ctrl)
+            self.db.flush()
+            return profile
+        except IntegrityError as exc:
+            self.db.rollback()
+            canonical = self.get_active_profile_by_user(user_id)
+            if canonical is not None:
+                return self._update_existing_primary_profile(
+                    canonical,
+                    presentation_gender=presentation_gender,
+                    stature_cm=stature_cm,
+                    reported_weight_kg=reported_weight_kg,
+                    initial_controls=initial_controls,
+                    avatar_name=avatar_name,
+                    body_shape=body_shape,
+                    age_range=age_range,
+                )
+            raise ConcurrencyError("Concurrent profile creation conflict; please retry.") from exc
 
     def get_profile(self, profile_id: uuid.UUID) -> Optional[BodyProfileModel]:
         """Retrieves profile with active revisions loaded."""
@@ -154,8 +198,8 @@ class ProfileRepository:
         )
         return self.db.scalars(stmt).unique().first()
 
-    def get_profiles_by_user(self, user_id: uuid.UUID) -> List[BodyProfileModel]:
-        """Retrieves all active profiles for a given user."""
+    def get_active_profile_by_user(self, user_id: uuid.UUID) -> Optional[BodyProfileModel]:
+        """Retrieves the single non-deleted canonical profile for a given user."""
         stmt = (
             select(BodyProfileModel)
             .where(and_(BodyProfileModel.user_id == user_id, BodyProfileModel.is_deleted == False))  # noqa: E712
@@ -167,7 +211,21 @@ class ProfileRepository:
             )
             .order_by(BodyProfileModel.created_at.desc())
         )
-        return list(self.db.scalars(stmt).unique().all())
+        return self.db.scalars(stmt).unique().first()
+
+    def get_profiles_by_user(self, user_id: uuid.UUID) -> List[BodyProfileModel]:
+        """Retrieves active profiles for a given user (at most one per DB invariant)."""
+        active = self.get_active_profile_by_user(user_id)
+        return [active] if active is not None else []
+
+    def soft_delete_profile(self, profile_id: uuid.UUID) -> bool:
+        """Marks a profile soft-deleted while preserving row and revision history."""
+        profile = self.get_profile(profile_id)
+        if not profile:
+            return False
+        profile.is_deleted = True
+        self.db.flush()
+        return True
 
     def update_profile_metadata(
         self,
@@ -333,7 +391,13 @@ class ProfileRepository:
             else:
                 self.db.add(m_model)
 
-        self.db.flush()
+        try:
+            self.db.flush()
+        except IntegrityError as exc:
+            self.db.rollback()
+            raise ConcurrencyError(
+                f"Optimistic lock conflict: revision {new_rev_number} already exists on profile {profile_id}."
+            ) from exc
         return new_rev, len(measurements)
 
     def update_controls(
@@ -400,5 +464,11 @@ class ProfileRepository:
                     )
                     self.db.add(cloned)
 
-        self.db.flush()
+        try:
+            self.db.flush()
+        except IntegrityError as exc:
+            self.db.rollback()
+            raise ConcurrencyError(
+                f"Optimistic lock conflict: revision {new_rev_number} already exists on profile {profile_id}."
+            ) from exc
         return new_rev

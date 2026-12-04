@@ -66,16 +66,19 @@ class ProfileService:
         stat_dec = Decimal(f"{stature_cm:.2f}")
         wt_dec = Decimal(f"{reported_weight_kg:.2f}") if reported_weight_kg is not None else None
 
-        profile = self.repo.create_profile(
-            user_id=requesting_user_id,
-            presentation_gender=presentation_gender,
-            stature_cm=stat_dec,
-            reported_weight_kg=wt_dec,
-            initial_controls=initial_controls,
-            avatar_name=avatar_name.strip() if avatar_name else None,
-            body_shape=body_shape.strip() if body_shape else None,
-            age_range=age_range.strip() if age_range else None,
-        )
+        try:
+            profile = self.repo.create_profile(
+                user_id=requesting_user_id,
+                presentation_gender=presentation_gender,
+                stature_cm=stat_dec,
+                reported_weight_kg=wt_dec,
+                initial_controls=initial_controls,
+                avatar_name=avatar_name.strip() if avatar_name else None,
+                body_shape=body_shape.strip() if body_shape else None,
+                age_range=age_range.strip() if age_range else None,
+            )
+        except ConcurrencyError as exc:
+            raise ConflictError(str(exc), code="PROFILE_CONFLICT")
         return profile
 
     def get_profile(self, profile_id: uuid.UUID, requesting_user_id: uuid.UUID) -> BodyProfileModel:
@@ -128,6 +131,12 @@ class ProfileService:
             age_range=age_range.strip() if age_range is not None else None,
         )
         return updated or profile
+
+    def delete_profile(self, profile_id: uuid.UUID, requesting_user_id: uuid.UUID) -> None:
+        """Soft-deletes a profile owned by requesting_user_id while preserving revision history."""
+        self.get_profile(profile_id, requesting_user_id)
+        if not self.repo.soft_delete_profile(profile_id):
+            raise NotFoundError(f"Profile {profile_id} was not found.")
 
     def get_revisions(self, profile_id: uuid.UUID, requesting_user_id: uuid.UUID) -> List[ProfileRevisionModel]:
         """Retrieves revision history for a profile."""

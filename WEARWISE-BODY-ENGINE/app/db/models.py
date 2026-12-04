@@ -20,6 +20,7 @@ from sqlalchemy import (
     Index,
     JSON,
     Uuid,
+    text,
 )
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -51,6 +52,16 @@ class BodyProfileModel(Base):
 
     revisions: Mapped[List["ProfileRevisionModel"]] = relationship(
         "ProfileRevisionModel", back_populates="profile", cascade="all, delete-orphan", order_by="ProfileRevisionModel.revision_number"
+    )
+
+    __table_args__ = (
+        Index(
+            "uq_body_profiles_active_user_id",
+            "user_id",
+            unique=True,
+            sqlite_where=text("is_deleted = 0"),
+            postgresql_where=text("is_deleted IS FALSE"),
+        ),
     )
 
 
