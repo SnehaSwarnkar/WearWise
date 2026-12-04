@@ -107,6 +107,7 @@ export class AnatomicalCollider {
   private tmpD = new THREE.Vector3();
   private tmpSpine = new THREE.Vector3();
   private tmpNeck = new THREE.Vector3();
+  private closestSample = { found: false, signedDist: 0, nx: 0, ny: 0, nz: 0 };
 
   public bind(skMesh: THREE.SkinnedMesh): void {
     this.skeleton = skMesh.skeleton;
@@ -310,13 +311,44 @@ export class AnatomicalCollider {
       cols.push({ name: 'chest_R', a: this.tmpA.clone(), b: this.tmpB.clone(), radius: 0.068 * widthScale });
     }
 
-    // Deltoid / shoulder & arms inner cores
-    pushCap('deltoid_L', this.bShoulderL, this.bUpperL, 0.050 * widthScale);
-    pushCap('deltoid_R', this.bShoulderR, this.bUpperR, 0.050 * widthScale);
-    pushCap('upperarm_L', this.bUpperL, this.bLowerL, 0.042 * widthScale);
-    pushCap('upperarm_R', this.bUpperR, this.bLowerR, 0.042 * widthScale);
-    pushCap('forearm_L', this.bLowerL, this.bWristL, 0.034 * widthScale);
-    pushCap('forearm_R', this.bLowerR, this.bWristR, 0.034 * widthScale);
+    // Deltoid / shoulder, elbow & arm inner cores
+    pushCap('deltoid_L', this.bShoulderL, this.bUpperL, 0.052 * widthScale);
+    pushCap('deltoid_R', this.bShoulderR, this.bUpperR, 0.052 * widthScale);
+    pushCap('upperarm_L', this.bUpperL, this.bLowerL, 0.044 * widthScale);
+    pushCap('upperarm_R', this.bUpperR, this.bLowerR, 0.044 * widthScale);
+    pushCap('forearm_L', this.bLowerL, this.bWristL, 0.038 * widthScale);
+    pushCap('forearm_R', this.bLowerR, this.bWristR, 0.038 * widthScale);
+
+    const pushJointCap = (name: string, bUpper: THREE.Bone | null, bLower: THREE.Bone | null, bWrist: THREE.Bone | null) => {
+      if (!bLower) return;
+      const pLo = new THREE.Vector3();
+      bLower.getWorldPosition(pLo);
+      const pA = pLo.clone();
+      const pB = pLo.clone();
+      if (bUpper) {
+        const pUp = new THREE.Vector3();
+        bUpper.getWorldPosition(pUp);
+        const dUp = pUp.sub(pLo);
+        if (dUp.lengthSq() > 1e-6) pA.addScaledVector(dUp.normalize(), 0.018 * heightScale);
+      }
+      if (bWrist) {
+        const pWr = new THREE.Vector3();
+        bWrist.getWorldPosition(pWr);
+        const dWr = pWr.sub(pLo);
+        const len = dWr.length();
+        if (len > 1e-4) {
+          const dir = dWr.multiplyScalar(1 / len);
+          pB.addScaledVector(dir, 0.030 * heightScale);
+          // Distal wrist/hand guard when elbows flex across the torso/sleeves
+          const pHandA = pLo.clone().addScaledVector(dir, len);
+          const pHandB = pHandA.clone().addScaledVector(dir, 0.075 * heightScale);
+          cols.push({ name: name.replace('elbow_', 'hand_'), a: pHandA, b: pHandB, radius: 0.030 * widthScale });
+        }
+      }
+      cols.push({ name, a: pA, b: pB, radius: 0.044 * widthScale });
+    };
+    pushJointCap('elbow_L', this.bUpperL, this.bLowerL, this.bWristL);
+    pushJointCap('elbow_R', this.bUpperR, this.bLowerR, this.bWristR);
 
     this.capsules = cols;
   }
@@ -353,10 +385,10 @@ export class AnatomicalCollider {
       this.skinnedPos[ix + 2] = sz;
     }
 
-    // Build flat spatial hash for upper-body triangles
+    // Build flat spatial hash for upper-body triangles (32 mm AABB pad so deep overlaps don't skip candidate triangles)
     this.hashHead.fill(-1);
     this.entryCount = 0;
-    const pad = 0.012;
+    const pad = 0.032;
 
     for (let t = 0; t < this.upperTriCount; t++) {
       const i0 = this.triIndices[t * 3] * 3;
@@ -465,6 +497,92 @@ export class AnatomicalCollider {
     out.set(ax + abx * v + acx * w, ay + aby * v + acy * w, az + abz * v + acz * w);
   }
 
+  /** Query Euclidean-closest upper-body skin triangle with edge/crease normal blending into this.closestSample. */
+  private queryClosestUpperTri(px: number, py: number, pz: number, maxDistM: number): void {
+    const sample = this.closestSample;
+    sample.found = false;
+    const gx = Math.floor(px / CELL_SIZE);
+    const gy = Math.floor(py / CELL_SIZE);
+    const gz = Math.floor(pz / CELL_SIZE);
+    const h = ((gx * 73856093) ^ (gy * 19349663) ^ (gz * 83492791)) & (TABLE_SIZE - 1);
+
+    let e = this.hashHead[h];
+    const stamp = ++this.visitStamp;
+    if (stamp === 0xffffffff) {
+      this.triVisited.fill(0);
+      this.visitStamp = 1;
+    }
+
+    const maxDist2 = maxDistM * maxDistM;
+    let minDist2 = maxDist2;
+    let clDx = 0, clDy = 0, clDz = 0;
+    let clNx = 0, clNy = 0, clNz = 0;
+    let tiedNx = 0, tiedNy = 0, tiedNz = 0;
+    let tiedCount = 0;
+
+    while (e !== -1) {
+      const t = this.entryTri[e];
+      e = this.entryNext[e];
+      if (this.triVisited[t] === stamp) continue;
+      this.triVisited[t] = stamp;
+
+      if (
+        px < this.triMinX[t] || px > this.triMaxX[t] ||
+        py < this.triMinY[t] || py > this.triMaxY[t] ||
+        pz < this.triMinZ[t] || pz > this.triMaxZ[t]
+      ) {
+        continue;
+      }
+
+      const i0 = this.triIndices[t * 3] * 3;
+      const i1 = this.triIndices[t * 3 + 1] * 3;
+      const i2 = this.triIndices[t * 3 + 2] * 3;
+      this.closestPointOnTri(
+        px, py, pz,
+        this.skinnedPos[i0], this.skinnedPos[i0 + 1], this.skinnedPos[i0 + 2],
+        this.skinnedPos[i1], this.skinnedPos[i1 + 1], this.skinnedPos[i1 + 2],
+        this.skinnedPos[i2], this.skinnedPos[i2 + 1], this.skinnedPos[i2 + 2],
+        this.tmpC
+      );
+
+      const dx = px - this.tmpC.x;
+      const dy = py - this.tmpC.y;
+      const dz = pz - this.tmpC.z;
+      const dist2 = dx * dx + dy * dy + dz * dz;
+      if (dist2 > maxDist2) continue;
+
+      const nx = this.triNormals[t * 3];
+      const ny = this.triNormals[t * 3 + 1];
+      const nz = this.triNormals[t * 3 + 2];
+      if (!sample.found || dist2 < minDist2 - 1e-6) {
+        minDist2 = dist2;
+        sample.found = true;
+        clDx = dx; clDy = dy; clDz = dz;
+        clNx = nx; clNy = ny; clNz = nz;
+        tiedNx = nx; tiedNy = ny; tiedNz = nz;
+        tiedCount = 1;
+      } else if (Math.abs(dist2 - minDist2) <= 1e-6) {
+        tiedNx += nx; tiedNy += ny; tiedNz += nz;
+        tiedCount++;
+      }
+    }
+
+    if (!sample.found) return;
+    let useNx = clNx, useNy = clNy, useNz = clNz;
+    if (tiedCount > 1) {
+      const nl = Math.hypot(tiedNx, tiedNy, tiedNz);
+      if (nl > 1e-6) {
+        useNx = tiedNx / nl;
+        useNy = tiedNy / nl;
+        useNz = tiedNz / nl;
+      }
+    }
+    sample.nx = useNx;
+    sample.ny = useNy;
+    sample.nz = useNz;
+    sample.signedDist = clDx * useNx + clDy * useNy + clDz * useNz;
+  }
+
   public resolveCollisions(
     pos: Float32Array,
     invMass: Float32Array,
@@ -499,6 +617,13 @@ export class AnatomicalCollider {
 
       for (let k = 0; k < this.capsules.length; k++) {
         const col = this.capsules[k];
+        const isLimbCap =
+          col.name.startsWith('deltoid_') ||
+          col.name.startsWith('upperarm_') ||
+          col.name.startsWith('elbow_') ||
+          col.name.startsWith('forearm_') ||
+          col.name.startsWith('hand_');
+        const effR = col.radius + (isLimbCap ? thicknessM * 0.5 : 0);
         const abx = col.b.x - col.a.x;
         const aby = col.b.y - col.a.y;
         const abz = col.b.z - col.a.z;
@@ -512,9 +637,9 @@ export class AnatomicalCollider {
           const rmy = my - (col.a.y + aby * tm);
           const rmz = mz - (col.a.z + abz * tm);
           const dm2 = rmx * rmx + rmy * rmy + rmz * rmz;
-          if (dm2 < col.radius * col.radius && dm2 > 1e-10) {
+          if (dm2 < effR * effR && dm2 > 1e-10) {
             const dm = Math.sqrt(dm2);
-            const pushM = (col.radius - dm) / dm;
+            const pushM = (effR - dm) / dm;
             pos[ix] = mx + rmx * pushM;
             pos[ix + 1] = my + rmy * pushM;
             pos[ix + 2] = mz + rmz * pushM;
@@ -530,9 +655,9 @@ export class AnatomicalCollider {
         const ry = pos[ix + 1] - cy;
         const rz = pos[ix + 2] - cz;
         const d2 = rx * rx + ry * ry + rz * rz;
-        if (d2 < col.radius * col.radius && d2 > 1e-10) {
+        if (d2 < effR * effR && d2 > 1e-10) {
           const d = Math.sqrt(d2);
-          const push = (col.radius - d) / d;
+          const push = (effR - d) / d;
           pos[ix] += rx * push;
           pos[ix + 1] += ry * push;
           pos[ix + 2] += rz * push;
@@ -546,84 +671,12 @@ export class AnatomicalCollider {
       for (let i = 0; i < particleCount; i++) {
         if (invMass[i] === 0) continue;
         const ix = i * 3;
-        const px = pos[ix];
-        const py = pos[ix + 1];
-        const pz = pos[ix + 2];
-
-        const gx = Math.floor(px / CELL_SIZE);
-        const gy = Math.floor(py / CELL_SIZE);
-        const gz = Math.floor(pz / CELL_SIZE);
-        const h = ((gx * 73856093) ^ (gy * 19349663) ^ (gz * 83492791)) & (TABLE_SIZE - 1);
-
-        let e = this.hashHead[h];
-        const stamp = ++this.visitStamp;
-        if (stamp === 0xffffffff) {
-          this.triVisited.fill(0);
-          this.visitStamp = 1;
-        }
-
-        let bestDepth = 0;
-        let bestCx = 0, bestCy = 0, bestCz = 0;
-        let bestNx = 0, bestNy = 0, bestNz = 0;
-
-        while (e !== -1) {
-          const t = this.entryTri[e];
-          e = this.entryNext[e];
-          if (this.triVisited[t] === stamp) continue;
-          this.triVisited[t] = stamp;
-
-          if (
-            px < this.triMinX[t] || px > this.triMaxX[t] ||
-            py < this.triMinY[t] || py > this.triMaxY[t] ||
-            pz < this.triMinZ[t] || pz > this.triMaxZ[t]
-          ) {
-            continue;
-          }
-
-          const i0 = this.triIndices[t * 3] * 3;
-          const i1 = this.triIndices[t * 3 + 1] * 3;
-          const i2 = this.triIndices[t * 3 + 2] * 3;
-          this.closestPointOnTri(
-            px, py, pz,
-            this.skinnedPos[i0], this.skinnedPos[i0 + 1], this.skinnedPos[i0 + 2],
-            this.skinnedPos[i1], this.skinnedPos[i1 + 1], this.skinnedPos[i1 + 2],
-            this.skinnedPos[i2], this.skinnedPos[i2 + 1], this.skinnedPos[i2 + 2],
-            this.tmpC
-          );
-
-          const dx = px - this.tmpC.x;
-          const dy = py - this.tmpC.y;
-          const dz = pz - this.tmpC.z;
-          const dist2 = dx * dx + dy * dy + dz * dz;
-          if (dist2 > 0.048 * 0.048) continue;
-
-          const nx = this.triNormals[t * 3];
-          const ny = this.triNormals[t * 3 + 1];
-          const nz = this.triNormals[t * 3 + 2];
-          const signedDist = dx * nx + dy * ny + dz * nz;
-
-          // Inside surface or closer than thicknessM (wide enough for curvy hips/chest while avoiding opposite side)
-          if (signedDist < thicknessM && signedDist > -0.042) {
-            const pen = thicknessM - signedDist;
-            if (pen > bestDepth) {
-              bestDepth = pen;
-              bestCx = this.tmpC.x;
-              bestCy = this.tmpC.y;
-              bestCz = this.tmpC.z;
-              bestNx = nx;
-              bestNy = ny;
-              bestNz = nz;
-            }
-          }
-        }
-
-        if (bestDepth > 0) {
-          // Damped push along outward normal (stronger on final substep to minimize residual penetration)
-          const push = bestDepth * pushFactor;
-          pos[ix] += bestNx * push;
-          pos[ix + 1] += bestNy * push;
-          pos[ix + 2] += bestNz * push;
-          void bestCx; void bestCy; void bestCz;
+        this.queryClosestUpperTri(pos[ix], pos[ix + 1], pos[ix + 2], 0.048);
+        if (this.closestSample.found && this.closestSample.signedDist < thicknessM && this.closestSample.signedDist > -0.048) {
+          const push = (thicknessM - this.closestSample.signedDist) * pushFactor;
+          pos[ix] += this.closestSample.nx * push;
+          pos[ix + 1] += this.closestSample.ny * push;
+          pos[ix + 2] += this.closestSample.nz * push;
           meshCorrections++;
         }
       }
@@ -651,64 +704,9 @@ export class AnatomicalCollider {
 
     for (let i = 0; i < particleCount; i++) {
       const ix = i * 3;
-      const px = pos[ix];
-      const py = pos[ix + 1];
-      const pz = pos[ix + 2];
-
-      const gx = Math.floor(px / CELL_SIZE);
-      const gy = Math.floor(py / CELL_SIZE);
-      const gz = Math.floor(pz / CELL_SIZE);
-      const h = ((gx * 73856093) ^ (gy * 19349663) ^ (gz * 83492791)) & (TABLE_SIZE - 1);
-
-      let e = this.hashHead[h];
-      const stamp = ++this.visitStamp;
-      if (stamp === 0xffffffff) {
-        this.triVisited.fill(0);
-        this.visitStamp = 1;
-      }
-
-      let worstPen = 0;
-      while (e !== -1) {
-        const t = this.entryTri[e];
-        e = this.entryNext[e];
-        if (this.triVisited[t] === stamp) continue;
-        this.triVisited[t] = stamp;
-
-        if (
-          px < this.triMinX[t] || px > this.triMaxX[t] ||
-          py < this.triMinY[t] || py > this.triMaxY[t] ||
-          pz < this.triMinZ[t] || pz > this.triMaxZ[t]
-        ) {
-          continue;
-        }
-
-        const i0 = this.triIndices[t * 3] * 3;
-        const i1 = this.triIndices[t * 3 + 1] * 3;
-        const i2 = this.triIndices[t * 3 + 2] * 3;
-        this.closestPointOnTri(
-          px, py, pz,
-          this.skinnedPos[i0], this.skinnedPos[i0 + 1], this.skinnedPos[i0 + 2],
-          this.skinnedPos[i1], this.skinnedPos[i1 + 1], this.skinnedPos[i1 + 2],
-          this.skinnedPos[i2], this.skinnedPos[i2 + 1], this.skinnedPos[i2 + 2],
-          this.tmpC
-        );
-
-        const dx = px - this.tmpC.x;
-        const dy = py - this.tmpC.y;
-        const dz = pz - this.tmpC.z;
-        if (dx * dx + dy * dy + dz * dz > 0.02 * 0.02) continue;
-
-        const nx = this.triNormals[t * 3];
-        const ny = this.triNormals[t * 3 + 1];
-        const nz = this.triNormals[t * 3 + 2];
-        const sd = dx * nx + dy * ny + dz * nz;
-        if (sd < 0 && sd > -0.018) {
-          const pen = -sd;
-          if (pen > worstPen) worstPen = pen;
-        }
-      }
-
-      if (worstPen > 0.0005) {
+      this.queryClosestUpperTri(pos[ix], pos[ix + 1], pos[ix + 2], 0.040);
+      if (this.closestSample.found && this.closestSample.signedDist < -0.0005 && this.closestSample.signedDist > -0.036) {
+        const worstPen = -this.closestSample.signedDist;
         penetratingCount++;
         sumPenM += worstPen;
         if (worstPen > maxPenM) maxPenM = worstPen;

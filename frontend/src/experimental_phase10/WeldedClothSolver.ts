@@ -555,7 +555,29 @@ export class WeldedClothSolver {
       const span = Math.abs(pL.x - pR.x) * 0.46;
       if (span > 0.11 && span < 0.28) shoulderAnchorX = span;
     }
-    const sleeveBlendWidth = Math.max(0.10, shoulderAnchorX * 0.78);
+    const sleeveBlendWidth = Math.max(0.085, shoulderAnchorX * 0.58);
+
+    // Rest arm bone segment positions for geometry-aware sleeve detection on unified meshes
+    const armSegs: { L?: { a: THREE.Vector3; b: THREE.Vector3 }; R?: { a: THREE.Vector3; b: THREE.Vector3 } } = {};
+    const bLoL = this.bones.get('lowerarm01.L');
+    const bLoR = this.bones.get('lowerarm01.R');
+    if (bUpL && bLoL) {
+      const a = new THREE.Vector3(), b = new THREE.Vector3();
+      bUpL.getWorldPosition(a); bLoL.getWorldPosition(b);
+      armSegs.L = { a, b };
+    }
+    if (bUpR && bLoR) {
+      const a = new THREE.Vector3(), b = new THREE.Vector3();
+      bUpR.getWorldPosition(a); bLoR.getWorldPosition(b);
+      armSegs.R = { a, b };
+    }
+    const distToSeg = (px: number, py: number, pz: number, a: THREE.Vector3, b: THREE.Vector3): number => {
+      const abx = b.x - a.x, aby = b.y - a.y, abz = b.z - a.z;
+      const ab2 = abx * abx + aby * aby + abz * abz;
+      if (ab2 < 1e-8) return Math.hypot(px - a.x, py - a.y, pz - a.z);
+      const t = Math.max(0, Math.min(1, ((px - a.x) * abx + (py - a.y) * aby + (pz - a.z) * abz) / ab2));
+      return Math.hypot(px - (a.x + abx * t), py - (a.y + aby * t), pz - (a.z + abz * t));
+    };
 
     garmentRoot.traverse((obj) => {
       const mesh = obj as THREE.Mesh;
@@ -587,24 +609,39 @@ export class WeldedClothSolver {
         let armRatio = 0.0;
         if (isSleeveL) {
           side = 1;
-          blend = Math.min(0.95, Math.max(0.42, (relX - shoulderAnchorX * 0.88) / sleeveBlendWidth));
-          armRatio = Math.min(1.0, Math.max(0.42, (relX - shoulderAnchorX * 0.95) / sleeveBlendWidth));
+          blend = Math.min(0.96, Math.max(0.32, (relX - shoulderAnchorX * 0.85) / sleeveBlendWidth));
+          armRatio = Math.min(1.0, Math.max(0.12, (relX - shoulderAnchorX * 0.92) / sleeveBlendWidth));
         } else if (isSleeveR) {
           side = -1;
-          blend = Math.min(0.95, Math.max(0.42, (-relX - shoulderAnchorX * 0.88) / sleeveBlendWidth));
-          armRatio = Math.min(1.0, Math.max(0.42, (-relX - shoulderAnchorX * 0.95) / sleeveBlendWidth));
+          blend = Math.min(0.96, Math.max(0.32, (-relX - shoulderAnchorX * 0.85) / sleeveBlendWidth));
+          armRatio = Math.min(1.0, Math.max(0.12, (-relX - shoulderAnchorX * 0.92) / sleeveBlendWidth));
         } else if (!isExcludedTorsoPanel && y >= shoulderCapY) {
-          if (absRelX > shoulderAnchorX * 0.92) {
+          if (absRelX > shoulderAnchorX * 0.86) {
             side = relX > 0 ? 1 : -1;
-            blend = Math.min(0.45, Math.max(0.0, (absRelX - shoulderAnchorX * 0.92) / sleeveBlendWidth));
-            armRatio = 0.0; // Torso shoulder cap follows shoulder01 deltoid cushion smoothly
+            const capT = (absRelX - shoulderAnchorX * 0.86) / sleeveBlendWidth;
+            blend = Math.min(0.85, Math.max(0.0, capT * 1.12));
+            armRatio = Math.min(0.58, Math.max(0.0, capT * 0.72));
           }
-        } else if (!isExcludedTorsoPanel && !mesh.name.includes('PANEL-') && y >= underarmY) {
-          // Single-mesh fallback (e.g. legacy TSH-WW-CREW-001): tag only above underarm seam
-          if (absRelX > shoulderAnchorX + 0.02) {
+        } else if (!isExcludedTorsoPanel && y >= underarmY - 0.03) {
+          if (absRelX > shoulderAnchorX * 0.86) {
             side = relX > 0 ? 1 : -1;
-            blend = Math.min(0.95, Math.max(0.0, (absRelX - shoulderAnchorX) / sleeveBlendWidth));
-            armRatio = Math.min(1.0, Math.max(0.25, (absRelX - shoulderAnchorX) / sleeveBlendWidth));
+            const axT = (absRelX - shoulderAnchorX * 0.86) / sleeveBlendWidth;
+            blend = Math.min(0.32, Math.max(0.0, axT * 0.55));
+            armRatio = Math.min(0.14, Math.max(0.0, axT * 0.24));
+          }
+        }
+        if (!isSleeveL && !isSleeveR && !isExcludedTorsoPanel && !mesh.name.includes('PANEL-') && y >= underarmY - 0.24) {
+          // Single-mesh storefront GLBs (e.g. geometry_0): torso tapers narrower below underarm while A-pose sleeves flare outward
+          const dropT = Math.max(0, Math.min(1, (underarmY - y) / 0.24));
+          const torsoBoundX = shoulderAnchorX * (0.92 - dropT * 0.14);
+          const candSide = relX > 0 ? 1 : -1;
+          const seg = candSide > 0 ? armSegs.L : armSegs.R;
+          const nearArm = seg ? distToSeg(x, y, z, seg.a, seg.b) < 0.115 : false;
+          if (absRelX > torsoBoundX && (absRelX > shoulderAnchorX * 0.98 || nearArm)) {
+            side = candSide;
+            const span = (absRelX - torsoBoundX) / sleeveBlendWidth;
+            blend = Math.max(blend, Math.min(0.95, Math.max(0.25, span)));
+            armRatio = Math.max(armRatio, Math.min(1.0, Math.max(0.08, span)));
           }
         }
 
@@ -737,20 +774,8 @@ export class WeldedClothSolver {
       addEdge(v2, v0, v1);
     }
 
-    for (const opps of edgeToOpp.values()) {
-      if (opps.length === 2 && opps[0] !== opps[1]) {
-        const bLen = dist(opps[0], opps[1]);
-        if (bLen > 1e-6) {
-          cA.push(opps[0]);
-          cB.push(opps[1]);
-          cLen.push(bLen);
-          cKind.push(ConstraintKind.BEND);
-          this.bendingCount++;
-        }
-      }
-    }
-
-    // Topstitch floating surface pocket panels onto underlying front-torso particles so pockets do not slide down
+    // Topstitch floating surface pocket panels onto underlying front-torso particles BEFORE bending
+    // so [0..structuralCount) is strictly structural and [structuralCount..conCount) is strictly BEND.
     if (tempPocketVerts.length > 0 && tempFrontTorsoVerts.length > 0) {
       for (const pIdx of tempPocketVerts) {
         let best1 = -1, best2 = -1;
@@ -776,17 +801,115 @@ export class WeldedClothSolver {
       }
     }
 
+    for (const opps of edgeToOpp.values()) {
+      if (opps.length === 2 && opps[0] !== opps[1]) {
+        const bLen = dist(opps[0], opps[1]);
+        if (bLen > 1e-6) {
+          cA.push(opps[0]);
+          cB.push(opps[1]);
+          cLen.push(bLen);
+          cKind.push(ConstraintKind.BEND);
+          this.bendingCount++;
+        }
+      }
+    }
+
+    // Sort structural constraints longest-first (shortest seam slivers LAST) so micro-edges
+    // distribute stretch evenly onto surrounding body quads rather than absorbing residual error.
+    const structIdx = Array.from({ length: this.structuralCount }, (_, i) => i);
+    structIdx.sort((i, j) => cLen[j] - cLen[i]);
+    const sortedCA = cA.slice();
+    const sortedCB = cB.slice();
+    const sortedCLen = cLen.slice();
+    const sortedCKind = cKind.slice();
+    for (let k = 0; k < this.structuralCount; k++) {
+      const src = structIdx[k];
+      sortedCA[k] = cA[src];
+      sortedCB[k] = cB[src];
+      sortedCLen[k] = cLen[src];
+      sortedCKind[k] = cKind[src];
+    }
+
     this.conCount = cA.length;
-    this.conA = new Int32Array(cA);
-    this.conB = new Int32Array(cB);
-    this.conRestLen = new Float32Array(cLen);
-    this.conKind = new Uint8Array(cKind);
+    this.conA = new Int32Array(sortedCA);
+    this.conB = new Int32Array(sortedCB);
+    this.conRestLen = new Float32Array(sortedCLen);
+    this.conKind = new Uint8Array(sortedCKind);
     this.conLambda = new Float32Array(this.conCount);
 
-    // Seat garment cleanly outside avatar skin (e.g. wider hips/chest) while keeping CAD rest lengths intact
+    // Smooth arm-coupling blend/armRatio fields across welded armhole/underarm transitions using
+    // inverse-length conductance weights so short (~2 mm) seam slivers stay tightly coupled together.
+    if (this.particleCount > 0 && this.structuralCount > 0) {
+      const nbrs: { q: number; w: number }[][] = Array.from({ length: this.particleCount }, () => []);
+      for (let c = 0; c < this.structuralCount; c++) {
+        const a = this.conA[c];
+        const b = this.conB[c];
+        const w = 0.015 / Math.max(0.0015, this.conRestLen[c]);
+        nbrs[a].push({ q: b, w });
+        nbrs[b].push({ q: a, w });
+      }
+      const nextBlend = new Float32Array(this.sleeveBlend);
+      const nextRatio = new Float32Array(this.sleeveArmRatio);
+      for (let iter = 0; iter < 6; iter++) {
+        nextBlend.set(this.sleeveBlend);
+        nextRatio.set(this.sleeveArmRatio);
+        for (let p = 0; p < this.particleCount; p++) {
+          if (this.isCollar[p] || nbrs[p].length === 0) continue;
+          const relX = this.restPos[p * 3] - gCenterX;
+          const absRelX = Math.abs(relX);
+          const py = this.restPos[p * 3 + 1];
+          if (absRelX < shoulderAnchorX * 0.62 || absRelX > shoulderAnchorX * 1.36 || py < underarmY - 0.24) continue;
+          const mySide = this.sleeveSide[p] !== 0 ? this.sleeveSide[p] : relX >= 0 ? 1 : -1;
+          let sumB = this.sleeveBlend[p];
+          let sumR = this.sleeveArmRatio[p];
+          let wSum = 1;
+          for (const { q, w } of nbrs[p]) {
+            if (this.sleeveSide[q] === 0 || this.sleeveSide[q] === mySide) {
+              sumB += this.sleeveBlend[q] * w;
+              sumR += this.sleeveArmRatio[q] * w;
+              wSum += w;
+            }
+          }
+          const avgB = sumB / wSum;
+          const avgR = sumR / wSum;
+          if (avgB > 0.02) {
+            this.sleeveSide[p] = mySide;
+            nextBlend[p] = avgB;
+            nextRatio[p] = avgR;
+          }
+        }
+        this.sleeveBlend.set(nextBlend);
+        this.sleeveArmRatio.set(nextRatio);
+      }
+    }
+
+    // Seat garment cleanly outside avatar skin at P0 while keeping pattern conRestLen intact
     if (this.particleCount > 0) {
-      for (let pass = 0; pass < 5; pass++) {
-        this.collider.resolveCollisions(this.pos, this.invMass, this.particleCount, 0.008, true, this.pos, 0.96);
+      const subDt = 1 / 240;
+      const invDt2 = 1 / (subDt * subDt);
+      const preAlphaWarp = (this.fabric.stretchCompliance / this.fabric.warpResistance) * invDt2;
+      const preAlphaWeft = (this.fabric.stretchCompliance / this.fabric.weftResistance) * invDt2;
+      const preAlphaShear = this.fabric.shearCompliance * invDt2;
+      const preAlphaBend = this.fabric.bendCompliance * invDt2;
+      for (let pass = 0; pass < 8; pass++) {
+        this.collider.resolveCollisions(this.pos, this.invMass, this.particleCount, 0.008, true, undefined, 0.96);
+        this.conLambda.fill(0);
+        this.solveConstraintsPass(preAlphaWarp, preAlphaWeft, preAlphaShear, preAlphaBend);
+      }
+      this.collider.resolveCollisions(this.pos, this.invMass, this.particleCount, 0.007, true, undefined, 0.98);
+      // Update restPos reference frame only for initially-buried non-collar vertices that moved > 4 mm to escape skin
+      // so torso guidance does not drag the shirt back inside larger bodies while conRestLen stays true to the pattern.
+      for (let p = 0; p < this.particleCount; p++) {
+        if (this.isCollar[p]) continue;
+        const ix = p * 3;
+        const dx = this.pos[ix] - this.restPos[ix];
+        const dy = this.pos[ix + 1] - this.restPos[ix + 1];
+        const dz = this.pos[ix + 2] - this.restPos[ix + 2];
+        if (dx * dx + dy * dy + dz * dz > 0.004 * 0.004) {
+          this.restPos[ix] = this.pos[ix];
+          this.restPos[ix + 1] = this.pos[ix + 1];
+          this.restPos[ix + 2] = this.pos[ix + 2];
+        }
       }
       this.prevPos.set(this.pos);
       this.syncMeshes();
@@ -907,6 +1030,73 @@ export class WeldedClothSolver {
     }
   }
 
+  private projectConstraintRange(
+    start: number,
+    end: number,
+    alphaWarp: number,
+    alphaWeft: number,
+    alphaShear: number,
+    alphaBend: number
+  ): void {
+    for (let c = start; c < end; c++) {
+      const a = this.conA[c];
+      const b = this.conB[c];
+      const wa = this.invMass[a];
+      const wb = this.invMass[b];
+      const wSum = wa + wb;
+      if (wSum === 0) continue;
+
+      const ia = a * 3;
+      const ib = b * 3;
+      const dx = this.pos[ia] - this.pos[ib];
+      const dy = this.pos[ia + 1] - this.pos[ib + 1];
+      const dz = this.pos[ia + 2] - this.pos[ib + 2];
+      const len = Math.sqrt(dx * dx + dy * dy + dz * dz);
+      if (len < 1e-7) continue;
+
+      const kind = this.conKind[c];
+      const baseAlpha =
+        kind === ConstraintKind.BEND
+          ? alphaBend
+          : kind === ConstraintKind.WARP
+            ? alphaWarp
+            : kind === ConstraintKind.WEFT
+              ? alphaWeft
+              : alphaShear;
+
+      // Length-normalized strain compliance so short (~2 mm) seam edges resist relative stretch proportionally to body quads
+      const restLen = this.conRestLen[c];
+      const alpha =
+        kind === ConstraintKind.BEND
+          ? baseAlpha
+          : baseAlpha * Math.min(1.6, Math.max(0.02, restLen / 0.015));
+
+      const C = len - restLen;
+      const dLambda = (-C - alpha * this.conLambda[c]) / (wSum + alpha);
+      this.conLambda[c] += dLambda;
+      const corr = dLambda / len;
+
+      if (wa > 0) {
+        this.pos[ia] += dx * corr * wa;
+        this.pos[ia + 1] += dy * corr * wa;
+        this.pos[ia + 2] += dz * corr * wa;
+      }
+      if (wb > 0) {
+        this.pos[ib] -= dx * corr * wb;
+        this.pos[ib + 1] -= dy * corr * wb;
+        this.pos[ib + 2] -= dz * corr * wb;
+      }
+    }
+  }
+
+  private solveConstraintsPass(alphaWarp: number, alphaWeft: number, alphaShear: number, alphaBend: number): void {
+    // Solve 2-hop bending before 1-hop structural edges so seam/structural lengths stay locked last
+    this.projectConstraintRange(this.structuralCount, this.conCount, alphaWarp, alphaWeft, alphaShear, alphaBend);
+    this.projectConstraintRange(0, this.structuralCount, alphaWarp, alphaWeft, alphaShear, alphaBend);
+    // Extra structural equalization sweep so short (~2 mm) seam edges redistribute strain cleanly onto neighbor quads
+    this.projectConstraintRange(0, this.structuralCount, alphaWarp, alphaWeft, alphaShear, alphaBend);
+  }
+
   public step(dtSec: number): void {
     if (this.particleCount === 0) return;
     const t0 = performance.now();
@@ -948,51 +1138,6 @@ export class WeldedClothSolver {
     const dsrE = this.deltaShoulderR.elements;
     const dlE = this.deltaArmL.elements;
     const drE = this.deltaArmR.elements;
-
-    const solveConstraintsPass = () => {
-      for (let c = 0; c < this.conCount; c++) {
-        const a = this.conA[c];
-        const b = this.conB[c];
-        const wa = this.invMass[a];
-        const wb = this.invMass[b];
-        const wSum = wa + wb;
-        if (wSum === 0) continue;
-
-        const ia = a * 3;
-        const ib = b * 3;
-        const dx = this.pos[ia] - this.pos[ib];
-        const dy = this.pos[ia + 1] - this.pos[ib + 1];
-        const dz = this.pos[ia + 2] - this.pos[ib + 2];
-        const len = Math.sqrt(dx * dx + dy * dy + dz * dz);
-        if (len < 1e-7) continue;
-
-        const kind = this.conKind[c];
-        const alpha =
-          kind === ConstraintKind.BEND
-            ? alphaBend
-            : kind === ConstraintKind.WARP
-              ? alphaWarp
-              : kind === ConstraintKind.WEFT
-                ? alphaWeft
-                : alphaShear;
-
-        const C = len - this.conRestLen[c];
-        const dLambda = (-C - alpha * this.conLambda[c]) / (wSum + alpha);
-        this.conLambda[c] += dLambda;
-        const corr = dLambda / len;
-
-        if (wa > 0) {
-          this.pos[ia] += dx * corr * wa;
-          this.pos[ia + 1] += dy * corr * wa;
-          this.pos[ia + 2] += dz * corr * wa;
-        }
-        if (wb > 0) {
-          this.pos[ib] -= dx * corr * wb;
-          this.pos[ib + 1] -= dy * corr * wb;
-          this.pos[ib + 2] -= dz * corr * wb;
-        }
-      }
-    };
 
     let stepColMs = 0;
     let stepCapCorr = 0;
@@ -1059,8 +1204,14 @@ export class WeldedClothSolver {
           const targetY = tyT + (tyG - tyT) * blend;
           const targetZ = tzT + (tzG - tzT) * blend;
 
-          // Gentle elastic arm guidance so XPBD constraints preserve sleeve shape and prevent shoulder horns
-          const pull = (0.025 + this.fabric.recoveryStiffness * 0.065) * blend;
+          // Gentle elastic arm guidance so XPBD constraints preserve sleeve shape and prevent shoulder horns;
+          // yield distal sleeve cuffs smoothly when the elbow flexes forward into the cuff.
+          const elbowFlex = side > 0 ? this.currentPose.elbowFlexL : this.currentPose.elbowFlexR;
+          const cuffYield =
+            elbowFlex > 5 && armRatio > 0.6
+              ? Math.max(0.28, 1.0 - (elbowFlex / 90) * 0.72 * ((armRatio - 0.6) / 0.4))
+              : 1.0;
+          const pull = (0.025 + this.fabric.recoveryStiffness * 0.065) * blend * cuffYield;
           nx += (targetX - nx) * pull;
           ny += (targetY - ny) * pull;
           nz += (targetZ - nz) * pull;
@@ -1098,8 +1249,8 @@ export class WeldedClothSolver {
       stepTunnel += colStats.tunnelingIncidents;
 
       // 3. Solve XPBD constraints after collision push to prevent residual stripe-stretch artifacts
-      solveConstraintsPass();
-      solveConstraintsPass();
+      this.solveConstraintsPass(alphaWarp, alphaWeft, alphaShear, alphaBend);
+      this.solveConstraintsPass(alphaWarp, alphaWeft, alphaShear, alphaBend);
       if (s === substeps - 1) {
         // Final clean skin-surface projection after last constraint pass so deltoid/arms stay strictly covered
         this.collider.resolveCollisions(
@@ -1109,7 +1260,7 @@ export class WeldedClothSolver {
           thicknessM * 0.92,
           true,
           undefined,
-          0.95
+          0.98
         );
       }
     }

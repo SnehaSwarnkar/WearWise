@@ -187,4 +187,95 @@ describe('WeldedClothSolver (Phase 10.4-10.7)', () => {
     expect(m.strainSummary).toBeDefined();
     expect(['Comfortable', 'Fitted', 'Snug', 'Tight']).toContain(m.strainSummary!.overallComfort);
   });
+
+  it('bounds short (~2 mm) underarm seam edge stretch at 90deg elevation instead of spiking', () => {
+    const group = new THREE.Group();
+    // Torso panel with a narrow 2.1 mm seam sliver adjacent to the armhole at x=0.16
+    const torsoGeom = new THREE.BufferGeometry();
+    torsoGeom.setAttribute(
+      'position',
+      new THREE.Float32BufferAttribute([
+        0.00, 0.90, 0.05,
+        0.1579, 0.90, 0.05,
+        0.16, 0.90, 0.05,
+        0.16, 1.18, 0.05,
+        0.1579, 1.18, 0.05,
+        0.00, 1.18, 0.05,
+      ], 3)
+    );
+    torsoGeom.setIndex([
+      0, 1, 4, 0, 4, 5,
+      1, 2, 3, 1, 3, 4,
+    ]);
+    const torsoMesh = new THREE.Mesh(torsoGeom, new THREE.MeshBasicMaterial());
+    torsoMesh.name = 'PANEL-FRONT-TORSO';
+
+    const sleeveGeom = new THREE.BufferGeometry();
+    sleeveGeom.setAttribute(
+      'position',
+      new THREE.Float32BufferAttribute([
+        0.16, 0.90, 0.05,
+        0.34, 1.00, 0.05,
+        0.34, 1.15, 0.05,
+        0.16, 1.18, 0.05,
+      ], 3)
+    );
+    sleeveGeom.setIndex([0, 1, 2, 0, 2, 3]);
+    const sleeveMesh = new THREE.Mesh(sleeveGeom, new THREE.MeshBasicMaterial());
+    sleeveMesh.name = 'PANEL-SLEEVE-L';
+    group.add(torsoMesh, sleeveMesh);
+
+    const solver = new WeldedClothSolver();
+    solver.bindAvatar(buildMockRiggedAvatar());
+    solver.bindGarment(group);
+
+    const p3 = ARTICULATED_POSES.find((p) => p.id === 'P3')!;
+    solver.setTargetPose(p3.state);
+    for (let i = 0; i < 60; i++) solver.step(1 / 60);
+
+    const m = solver.getMetrics();
+    expect(Number.isFinite(m.maxStretchRatio)).toBe(true);
+    expect(m.maxStretchRatio).toBeLessThan(2.5);
+  });
+
+  it('couples unified single-mesh sleeves and prevents forearm collision tunneling at 60deg elbow flexion', () => {
+    const group = new THREE.Group();
+    // Single-mesh geometry_0 style garment spanning torso and angled A-pose left cuff below underarm
+    const geom = new THREE.BufferGeometry();
+    geom.setAttribute(
+      'position',
+      new THREE.Float32BufferAttribute([
+        -0.14, 0.92, 0.06,
+         0.14, 0.92, 0.06,
+         0.16, 1.24, 0.06,
+        -0.14, 1.24, 0.06,
+         0.33, 1.01, 0.02,
+         0.35, 1.12, 0.02,
+      ], 3)
+    );
+    geom.setIndex([
+      0, 1, 2, 0, 2, 3,
+      1, 4, 5, 1, 5, 2,
+    ]);
+    const mesh = new THREE.Mesh(geom, new THREE.MeshBasicMaterial());
+    mesh.name = 'geometry_0';
+    group.add(mesh);
+
+    const solver = new WeldedClothSolver();
+    solver.bindAvatar(buildMockRiggedAvatar());
+    solver.bindGarment(group);
+
+    const p6 = ARTICULATED_POSES.find((p) => p.id === 'P6')!;
+    solver.setTargetPose(p6.state);
+    for (let i = 0; i < 45; i++) solver.step(1 / 60);
+    const m6 = solver.getMetrics();
+    expect(m6.maxPenetrationMm).toBeLessThan(2.0);
+
+    const p3 = ARTICULATED_POSES.find((p) => p.id === 'P3')!;
+    solver.setTargetPose(p3.state);
+    for (let i = 0; i < 45; i++) solver.step(1 / 60);
+    const m3 = solver.getMetrics();
+    expect(m3.maxDisplacementCm).toBeGreaterThan(2.0);
+    expect(m3.maxPenetrationMm).toBeLessThan(2.0);
+  });
 });

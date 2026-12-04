@@ -165,7 +165,28 @@ To allow plugging in an external or self-hosted multi-view garment reconstructio
 
 ---
 
-## 10. Ordered Next Product-Critical Work
+## 10. Shopper Cloth Underarm Seam Stretch & Elbow-Flex Collision Fixes (`2026-12-04`)
+
+### 10.1 Root Causes Reproduced
+
+Reproducing `/try-on` poses `P0` (`0°`), `P2` (`45°`), `P3` (`90°`), and `P6` (`60°` Elbows Bent) against `PROFILE_B_ATHLETIC_MALE.glb` (`TSH-EXP-PHASE10_M.glb` and unified `TSH-WW-CREW-001_M.glb` `geometry_0`) identified four coupled defects:
+1. **Unweighted Seam Coupling & Constraint Ordering ([WeldedClothSolver.ts](frontend/src/experimental_phase10/WeldedClothSolver.ts)):** `PANEL-SLEEVE-L/R` jumped abruptly from `armRatio = 0` on adjacent torso edges to `armRatio >= 0.42` across a single `2.14 mm` underarm sliver, `alpha` was not normalized by edge rest length (`conRestLen`), and `BEND` constraints solved after `WARP`/`WEFT` pulled `2.14 mm` seam edges back apart (`5.80x` on `TSH-EXP-PHASE10_M.glb` at `P3`).
+2. **Single-Mesh A-Pose Sleeve Detection & Rest-Frame Overlap (`TSH-WW-CREW-001_M.glb` `geometry_0`):** Sleeve tagging previously skipped vertices below `underarmY` and left `restPos` guidance inside `PROFILE_B_ATHLETIC_MALE`'s chest/rib volume (`1314/2022` vertices initially buried up to `-23.7 mm` due to narrower baked Z-depth), producing abdomen shredding at `P0` (`5.561x`) and `11.377x` stretch at `P3`.
+3. **Forearm/Elbow Capsule & Narrow-Phase Crease Ambiguity ([AnatomicalCollider.ts](frontend/src/experimental_phase10/AnatomicalCollider.ts)):** Triangle AABBs used a `12 mm` pad, capsule projection omitted limb clearance margin and elbow/hand guards, and narrow-phase spatial queries picked maximum `thicknessM - signedDist` rather than the Euclidean-closest skin surface (`10.61–15.06 mm` forearm/elbow penetrations at `P6`).
+
+### 10.2 Implemented Fixes & Measured Results
+
+- **[WeldedClothSolver.ts](frontend/src/experimental_phase10/WeldedClothSolver.ts):** Added rest arm-segment (`upperarm01 -> lowerarm01`) + tapered torso-contour sleeve classification for unified meshes (`geometry_0`), 6 inverse-length Jacobi smoothing passes across seam transitions (`absRelX` band `[0.62..1.36] * shoulderAnchorX`), `BEND`-before-`STRUCTURAL` longest-first solve ordering with two structural sweeps and length-normalized XPBD compliance (`restLen / 0.015`), distal sleeve cuff yield under elbow flexion (`cuffYield`), and pre-fit `P0` drape relaxation that updates buried non-collar `restPos` frame targets while keeping `conRestLen` unchanged so tension heatmaps remain grounded in simulated mesh-edge stretch.
+- **[AnatomicalCollider.ts](frontend/src/experimental_phase10/AnatomicalCollider.ts):** Added `elbow_L/R` and distal `hand_L/R` capsules, widened limb capsule radii with `0.5 * thicknessM` clearance margin, expanded spatial-hash triangle AABB padding to `32 mm`, and extracted shared `queryClosestUpperTri()` ranking by Euclidean minimum `dist2` with crease normal blending (`<= 1 mm` tie tolerance).
+- **Measured Before -> After (`PROFILE_B_ATHLETIC_MALE.glb`, `140` browser solver steps):**
+  - `TSH-EXP-PHASE10_M.glb`: `P0` `maxStretch` `1.890 -> 1.208` (`maxPenMm = 0.00`), `P2` (`45°`) `4.210 -> 1.678` (`2.33 -> 0.00 mm`), `P3` (`90°`) `5.800` (`2.14 mm` edge) -> `2.246` (`11.32 mm` edge, `7.79 -> 0.00 mm` pen), `P6` (`60°` Elbows Bent) `2.174 -> 1.186` (`12.28–15.06 mm -> 0.00 mm` pen, `0/3145`).
+  - `TSH-WW-CREW-001_M.glb` (`geometry_0`): `P0` `5.561 -> 1.417` (`3.97 -> 0.00 mm`), `P2` `6.805 -> 1.553` (`0.00 mm`), `P3` `11.377 -> 1.732` (`7.29 -> 0.00 mm`), `P6` `5.355 -> 1.425` (`10.61 -> 0.00 mm`, `0/2022`).
+- **Remaining Disclosed Limits & Isolation:** Protected Anny avatar skin weights still exhibit `6.391x` axilla mesh stretch on `PROFILE_B_ATHLETIC_MALE.glb` at `P3` (`90°`) independently of cloth simulation (and testing `TSH-WW-CREW-001_M.glb` directly on unscaled `anny_skinned_male.glb` leaves `4.08 mm` at `P3` / `6.76 mm` at `P6` with `12.60x–36.43x` avatar skin stretch). At `90°` (`P3`), the open top of the wide sleeve mouth still exposes a wedge of upper arm/deltoid skin where gravity drapes the cuff slightly below the raised upper arm contour, and `PANEL-POCKET-CHEST` retains its pre-existing coplanar Z-fighting on `TSH-EXP-PHASE10_M.glb`.
+- **Verification (Post-Final Edit):** `frontend` (`npx tsc --noEmit` `0` errors, `vitest run --run` `9` files / `33` passed including two new `WeldedClothSolver.test.ts` regression cases, `vite build` `637 ms`), `backend` pytest (`13 passed`), offline `WEARWISE-BODY-ENGINE` pytest (`MONGODB_URI=""`, `--ignore=tests/test_mongodb_live.py --ignore=tests/test_phase13_body_engine_rbac.py`: `427 passed`), and `graded_m2rc/checksums_sha256.json` (`57/57` intact).
+
+---
+
+## 11. Ordered Next Product-Critical Work
 
 1. **Multi-Category Authored 3D Patterns, Side/Sleeve Mapping & Robust Appearance Validation:** Build true pattern-authored 3D templates for non-tee apparel categories (polos/button shirts, outerwear, dresses, skirts, trousers with lower-body collider integration), extend UV/image appearance mapping cleanly to sleeve/side/trim panels where mesh correspondence is unambiguous, harden appearance isolation beyond uniform studio backdrops (including live browser orbit validation against real merchant photos), and close real DXF/SVG 2D-to-3D synthesis (`Method A`) or validated external reconstruction (`501`).
 2. **Physical Cloth Calibration & Validated Arm Articulation (Separate Track):** Calibrate XPBD cloth parameters and `0°–90°` shoulder/sleeve deformation against physical textile bench data (resolving initial settle transient spikes and pocket Z-fighting) while continuing to treat screen heatmaps as relative mesh deformation until physical textile validation completes.
