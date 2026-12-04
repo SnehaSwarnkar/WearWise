@@ -236,3 +236,178 @@ def test_unique_active_profile_migration_allows_soft_deleted_plus_one_active(tmp
             {"id": uuid.uuid4().hex, "uid": user_hex},
         )
     engine.dispose()
+
+
+def test_local_profile_repair_guards_dry_run_and_explicit_soft_delete(tmp_path, monkeypatch):
+    """
+    Tests local-only duplicate body_profiles audit & user-directed repair utility against
+    an isolated temporary SQLite DB fixture without touching WEARWISE-BODY-ENGINE/data/wearwise.db.
+    """
+    import json
+    from app.db import local_profile_repair as repair_mod
+
+    local_dir = tmp_path / "isolated_data"
+    local_dir.mkdir()
+    db_file = local_dir / "fixture_profiles.db"
+    db_url = f"sqlite:///{db_file}"
+
+    cfg = Config(str(ALEMBIC_INI))
+    cfg.set_main_option("sqlalchemy.url", db_url)
+    command.upgrade(cfg, "001_initial_schema")
+
+    # Seed isolated fixture with 2 duplicate users + child revisions, measurements, and controls
+    u1, u2, u_clean = uuid.uuid4().hex, uuid.uuid4().hex, uuid.uuid4().hex
+    u1_keep, u1_drop = uuid.uuid4().hex, uuid.uuid4().hex
+    u2_keep, u2_drop, u2_hist_deleted = uuid.uuid4().hex, uuid.uuid4().hex, uuid.uuid4().hex
+    u_clean_keep = uuid.uuid4().hex
+    rev_drop_id, rev_keep_id = uuid.uuid4().hex, uuid.uuid4().hex
+
+    eng = create_engine(db_url)
+    with eng.begin() as conn:
+        for col_name, col_type in (
+            ("avatar_name", "VARCHAR(80)"),
+            ("body_shape", "VARCHAR(48)"),
+            ("age_range", "VARCHAR(32)"),
+        ):
+            conn.execute(text(f"ALTER TABLE body_profiles ADD COLUMN {col_name} {col_type}"))
+
+        rows = [
+            (u1_keep, u1, 1, "Avatar Keep 1", "hourglass", "25-34", "feminine", 169.50, 62.50, 0),
+            (u1_drop, u1, 1, "Avatar Drop 1", "rectangle", "25-34", "feminine", 175.00, 68.00, 0),
+            (u2_keep, u2, 1, None, "athletic", "30-39", "masculine", 181.25, 79.00, 0),
+            (u2_drop, u2, 1, "Avatar Drop 2", "broad", "30-39", "masculine", 183.00, 81.00, 0),
+            (u2_hist_deleted, u2, 1, "Old Deleted", None, None, "masculine", 180.00, None, 1),
+            (u_clean_keep, u_clean, 1, "Single Clean", None, None, "neutral", 172.00, None, 0),
+        ]
+        for pid, uid, rev_num, av_name, shape, age, gender, stature, weight, deleted in rows:
+            conn.execute(
+                text(
+                    "INSERT INTO body_profiles "
+                    "(id, user_id, current_revision, avatar_name, body_shape, age_range, presentation_gender, stature_cm, reported_weight_kg, is_deleted) "
+                    "VALUES (:id, :uid, :rev, :av, :sh, :age, :gen, :st, :wt, :del)"
+                ),
+                {
+                    "id": pid,
+                    "uid": uid,
+                    "rev": rev_num,
+                    "av": av_name,
+                    "sh": shape,
+                    "age": age,
+                    "gen": gender,
+                    "st": stature,
+                    "wt": weight,
+                    "del": deleted,
+                },
+            )
+
+        # Attach revision, measurement, and shape control rows to the row that will be soft-deleted
+        for rid, pid in [(rev_keep_id, u1_keep), (rev_drop_id, u1_drop)]:
+            conn.execute(
+                text("INSERT INTO profile_revisions (id, profile_id, revision_number) VALUES (:rid, :pid, 1)"),
+                {"rid": rid, "pid": pid},
+            )
+            conn.execute(
+                text(
+                    "INSERT INTO body_measurements "
+                    "(id, revision_id, measurement_code, value_cm, unit, acquisition_method, validation_state, lifecycle_status, assessment_state, landmark_convention) "
+                    "VALUES (:mid, :rid, 'stature', 175.00, 'cm', 'user_reported', 'unvalidated', 'active', 'eligible', 'plantar_to_vertex')"
+                ),
+                {"mid": uuid.uuid4().hex, "rid": rid},
+            )
+            conn.execute(
+                text(
+                    "INSERT INTO body_shape_controls (id, revision_id, chest_fullness) "
+                    "VALUES (:cid, :rid, 0.77)"
+                ),
+                {"cid": uuid.uuid4().hex, "rid": rid},
+            )
+
+    # 1. Refusal guards: non-SQLite, non-development APP_ENV / WEARWISE_ENV, outside repo data dir, :memory:
+    with pytest.raises(repair_mod.LocalRepairGuardError):
+        repair_mod.validate_local_repair_target("postgresql://user:pass@localhost/db", app_env="development", allowed_data_dir=local_dir)
+    with pytest.raises(repair_mod.LocalRepairGuardError):
+        repair_mod.validate_local_repair_target(db_url, app_env="production", allowed_data_dir=local_dir)
+    with pytest.raises(repair_mod.LocalRepairGuardError):
+        repair_mod.validate_local_repair_target(db_url, app_env="staging", allowed_data_dir=local_dir)
+    with pytest.raises(repair_mod.LocalRepairGuardError):
+        repair_mod.validate_local_repair_target(db_url, app_env="development", wearwise_env="production", allowed_data_dir=local_dir)
+    with pytest.raises(repair_mod.LocalRepairGuardError):
+        repair_mod.validate_local_repair_target("sqlite:///:memory:", app_env="development", allowed_data_dir=local_dir)
+    # Unpatched default LOCAL_DATA_DIR must refuse external tmp_path location
+    with pytest.raises(repair_mod.LocalRepairGuardError):
+        repair_mod.validate_local_repair_target(db_url, app_env="development")
+
+    # 2. Dry-run default produces privacy-minimized summary (zero measurements/controls) and writes nothing
+    monkeypatch.setattr(repair_mod, "LOCAL_DATA_DIR", local_dir)
+    monkeypatch.setenv("APP_ENV", "development")
+    monkeypatch.setenv("WEARWISE_ENV", "development")
+
+    dry_res = repair_mod.run_local_profile_repair(
+        db_url=db_url,
+        keepers={u1: u1_keep, u2: u2_keep},  # even with keepers passed, apply=False must not mutate
+        apply=False,
+    )
+    assert dry_res["mode"] == "dry_run"
+    assert dry_res["modified_count"] == 0
+    assert dry_res["duplicate_user_count"] == 2
+    dry_serialized = json.dumps(dry_res)
+    for forbidden_key_or_val in ("stature", "measurement", "chest_fullness", "0.77", "175.0", "68.0", "hourglass"):
+        assert forbidden_key_or_val not in dry_serialized
+    for g in dry_res["duplicate_users"]:
+        assert set(g.keys()) == {"user_id", "active_count", "profiles"}
+        for prof in g["profiles"]:
+            assert set(prof.keys()).issubset({"profile_id", "avatar_name", "created_at", "updated_at"})
+
+    # Confirm CLI entry defaults to dry-run (exit 0) and external paths exit 1
+    assert repair_mod.main(["--db-url", db_url]) == 0
+    assert repair_mod.main(["--db-url", f"sqlite:///{tmp_path / 'outside.db'}"]) == 1
+
+    # 3. Apply fails visibly without mutating rows when a duplicate user's keeper is missing or wrong-user/deleted
+    with pytest.raises(repair_mod.LocalRepairGuardError):
+        repair_mod.run_local_profile_repair(db_url=db_url, keepers={u1: u1_keep}, apply=True)
+    with pytest.raises(repair_mod.LocalRepairGuardError):
+        repair_mod.run_local_profile_repair(db_url=db_url, keepers={u1: u1_keep, u2: u2_hist_deleted}, apply=True)
+    with pytest.raises(repair_mod.LocalRepairGuardError):
+        repair_mod.run_local_profile_repair(db_url=db_url, keepers={u1: u1_keep, u2: u1_drop}, apply=True)
+
+    with eng.connect() as conn:
+        assert conn.execute(text("SELECT COUNT(*) FROM body_profiles WHERE is_deleted = 0")).scalar() == 5
+
+    # 4. Explicit keeper repair soft-deletes non-keepers while preserving all rows and child revisions/measurements
+    apply_res = repair_mod.run_local_profile_repair(
+        db_url=db_url,
+        keepers={u1: u1_keep, u2: u2_keep},
+        apply=True,
+    )
+    assert apply_res["mode"] == "applied"
+    assert apply_res["modified_count"] == 2
+    assert set(apply_res["soft_deleted_profile_ids"]) == {u1_drop, u2_drop}
+
+    with eng.connect() as conn:
+        assert conn.execute(text("SELECT COUNT(*) FROM body_profiles")).scalar() == 6
+        assert conn.execute(text("SELECT COUNT(*) FROM body_profiles WHERE is_deleted = 0")).scalar() == 3
+        assert conn.execute(text("SELECT is_deleted FROM body_profiles WHERE id = :id"), {"id": u1_keep}).scalar() == 0
+        assert conn.execute(text("SELECT is_deleted FROM body_profiles WHERE id = :id"), {"id": u1_drop}).scalar() == 1
+        assert conn.execute(text("SELECT is_deleted FROM body_profiles WHERE id = :id"), {"id": u2_keep}).scalar() == 0
+        assert conn.execute(text("SELECT is_deleted FROM body_profiles WHERE id = :id"), {"id": u2_drop}).scalar() == 1
+        # Preserved child revisions, measurements, and controls on the soft-deleted profile
+        assert conn.execute(text("SELECT COUNT(*) FROM profile_revisions WHERE profile_id = :pid"), {"pid": u1_drop}).scalar() == 1
+        assert conn.execute(text("SELECT COUNT(*) FROM body_measurements WHERE revision_id = :rid"), {"rid": rev_drop_id}).scalar() == 1
+        assert conn.execute(text("SELECT COUNT(*) FROM body_shape_controls WHERE revision_id = :rid"), {"rid": rev_drop_id}).scalar() == 1
+    eng.dispose()
+
+    # 5. Repaired isolated DB now upgrades cleanly through migration 002_unique_active_profile_per_user
+    command.upgrade(cfg, "head")
+    post_eng = create_engine(db_url)
+    idxs = {i.get("name") for i in inspect(post_eng).get_indexes("body_profiles")}
+    assert "uq_body_profiles_active_user_id" in idxs
+    post_eng.dispose()
+
+    # 6. Separate fresh clean temporary DB still upgrades directly 001 -> head cleanly
+    clean_db = tmp_path / "separate_clean.db"
+    clean_cfg = Config(str(ALEMBIC_INI))
+    clean_cfg.set_main_option("sqlalchemy.url", f"sqlite:///{clean_db}")
+    command.upgrade(clean_cfg, "head")
+    clean_eng = create_engine(f"sqlite:///{clean_db}")
+    assert "uq_body_profiles_active_user_id" in {i.get("name") for i in inspect(clean_eng).get_indexes("body_profiles")}
+    clean_eng.dispose()

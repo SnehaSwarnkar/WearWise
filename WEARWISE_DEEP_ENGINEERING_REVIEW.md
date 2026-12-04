@@ -155,9 +155,19 @@ To allow plugging in an external or self-hosted multi-view garment reconstructio
 
 ---
 
-## 9. Ordered Next Product-Critical Work
+## 9. Single Active Profile Invariant & Local SQLite Duplicate Audit/Repair Workflow
+
+- **Database & Repository Invariant ([models.py](WEARWISE-BODY-ENGINE/app/db/models.py), [002_unique_active_profile_per_user.py](WEARWISE-BODY-ENGINE/alembic/versions/002_unique_active_profile_per_user.py), [profile_repository.py](WEARWISE-BODY-ENGINE/app/repositories/profile_repository.py)):** Partial unique index `uq_body_profiles_active_user_id` restricts `body_profiles(user_id)` to at most one non-deleted row (`is_deleted = 0` on SQLite, `is_deleted IS FALSE` on PostgreSQL). Concurrent `POST /api/v1/profiles` calls converge via `IntegrityError` handling onto the single canonical profile ID or fail cleanly with HTTP `409 CONFLICT`. `002_unique_active_profile_per_user` aborts non-destructively with an actionable diagnostic if duplicate active rows pre-exist.
+- **Operator-Directed Local Audit/Repair CLI ([local_profile_repair.py](WEARWISE-BODY-ENGINE/app/db/local_profile_repair.py)):**
+  - Strictly scoped to `APP_ENV=development` (and `WEARWISE_ENV=development` if set), SQLite dialect, and files inside `WEARWISE-BODY-ENGINE/data/`.
+  - Defaults to read-only **dry-run**, outputting only `user_id`, `profile_id`, `avatar_name` (if present), and timestamps (`created_at`, `updated_at`) — never body measurements or shape controls.
+  - Applying changes requires explicit `--apply` plus an explicit `--keep <user_id>=<profile_id>` (or `--keep-json <path>`) for every duplicate user, and only sets `is_deleted = true` on superseded active rows while preserving all rows and `profile_revisions` history.
+
+---
+
+## 10. Ordered Next Product-Critical Work
 
 1. **Multi-Category Authored 3D Patterns, Side/Sleeve Mapping & Robust Appearance Validation:** Build true pattern-authored 3D templates for non-tee apparel categories (polos/button shirts, outerwear, dresses, skirts, trousers with lower-body collider integration), extend UV/image appearance mapping cleanly to sleeve/side/trim panels where mesh correspondence is unambiguous, harden appearance isolation beyond uniform studio backdrops (including live browser orbit validation against real merchant photos), and close real DXF/SVG 2D-to-3D synthesis (`Method A`) or validated external reconstruction (`501`).
 2. **Physical Cloth Calibration & Validated Arm Articulation (Separate Track):** Calibrate XPBD cloth parameters and `0°–90°` shoulder/sleeve deformation against physical textile bench data (resolving initial settle transient spikes and pocket Z-fighting) while continuing to treat screen heatmaps as relative mesh deformation until physical textile validation completes.
-3. **One-Primary-Avatar Backend Invariant & Calibration Parity:** Enforce one primary avatar per `user_id` inside `ProfileService.create_profile` (`WEARWISE-BODY-ENGINE/app/services/profile_service.py`) to match the frontend single-avatar UX, and align `/try-on` size advice dynamically with `HonestFitEngine` intervals when human volunteer data replaces `PROVISIONAL_EASE_INTERVALS`.
+3. **Anny Semantic Calibration & Fit Parity:** Reconcile downward `belly_fullness` / broad-waist Anny bounds honestly in UI disclosures and ease calculation weights, and align `/try-on` size advice dynamically with `HonestFitEngine` intervals when human volunteer data replaces `PROVISIONAL_EASE_INTERVALS`. The single non-deleted profile per customer `user_id` invariant is now enforced at DB/migration/repository layers (`uq_body_profiles_active_user_id`), pending explicit local dev duplicate selection where legacy rows exist.
 4. **Portal Privacy, Readiness Gates & Containerized Runtime:** Keep customer routes strictly isolated from engineering telemetry and restricted `/admin/diagnostics`, gate external VTON (`FASHN_API_KEY` / `VTON_API_URL`) and any future image-to-3D provider (`501`) behind explicit readiness checks, and package Body Engine in Linux containers to eliminate Windows DLL signing blocks.
