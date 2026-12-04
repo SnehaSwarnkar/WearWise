@@ -54,6 +54,7 @@ export class WorkerClothClient {
   private targetPose: ArticulationState = { ...NEUTRAL_POSE };
   private fabricId = 'waffle_knit_240';
   private latestStrain: Float32Array = new Float32Array(0);
+  private pendingWorkerDt = 0;
 
   private lastStepSentAt = 0;
   private workerCommMs = 0;
@@ -193,6 +194,9 @@ export class WorkerClothClient {
           avatarData.skinWeights.buffer,
           avatarData.boneLocalMatrices.buffer,
           avatarData.inverseBindMatrices.buffer,
+          avatarData.bindMatrix.buffer,
+          avatarData.bindMatrixInverse.buffer,
+          avatarData.meshMatrixWorld.buffer,
           ...garmentMeshes.flatMap((g) => [g.positions.buffer, g.indices.buffer]),
         ];
 
@@ -299,8 +303,10 @@ export class WorkerClothClient {
       }
     });
     if (!skMesh) return null;
-    const sk = (skMesh as THREE.SkinnedMesh).skeleton;
-    const geom = (skMesh as THREE.SkinnedMesh).geometry;
+    const avMesh = skMesh as THREE.SkinnedMesh;
+    avMesh.updateMatrixWorld(true);
+    const sk = avMesh.skeleton;
+    const geom = avMesh.geometry;
 
     const pos = new Float32Array(geom.attributes.position.array as ArrayLike<number>);
     const idx = new Uint32Array(geom.index!.array as ArrayLike<number>);
@@ -311,15 +317,35 @@ export class WorkerClothClient {
     const boneParents = sk.bones.map((b) => (b.parent && (b.parent as THREE.Bone).isBone ? sk.bones.indexOf(b.parent as THREE.Bone) : -1));
     const boneLocalMatrices = new Float32Array(sk.bones.length * 16);
     const inverseBindMatrices = new Float32Array(sk.bones.length * 16);
+    const bindMatrix = new Float32Array(avMesh.bindMatrix.elements);
+    const bindMatrixInverse = new Float32Array(avMesh.bindMatrixInverse.elements);
+    const meshMatrixWorld = new Float32Array(avMesh.matrixWorld.elements);
     for (let i = 0; i < sk.bones.length; i++) {
-      sk.bones[i].updateMatrix();
-      sk.bones[i].matrix.toArray(boneLocalMatrices, i * 16);
+      if (boneParents[i] === -1) {
+        sk.bones[i].updateWorldMatrix(true, false);
+        sk.bones[i].matrixWorld.toArray(boneLocalMatrices, i * 16);
+      } else {
+        sk.bones[i].updateMatrix();
+        sk.bones[i].matrix.toArray(boneLocalMatrices, i * 16);
+      }
       if (sk.boneInverses[i]) {
         sk.boneInverses[i].toArray(inverseBindMatrices, i * 16);
       }
     }
 
-    return { positions: pos, indices: idx, skinIndices, skinWeights, boneNames, boneParents, boneLocalMatrices, inverseBindMatrices };
+    return {
+      positions: pos,
+      indices: idx,
+      skinIndices,
+      skinWeights,
+      boneNames,
+      boneParents,
+      boneLocalMatrices,
+      inverseBindMatrices,
+      bindMatrix,
+      bindMatrixInverse,
+      meshMatrixWorld,
+    };
   }
 
   private serializeGarment(garmentRoot: THREE.Object3D): SerializedGarmentMesh[] {
@@ -446,26 +472,35 @@ export class WorkerClothClient {
   public step(dtSec: number): void {
     if (this.state === 'IDLE' || this.state === 'INITIALIZING' || this.state === 'RESETTING') return;
 
-    const lerpFactor = Math.min(1, dtSec * 8.5);
-    (Object.keys(this.currentPose) as (keyof ArticulationState)[]).forEach((k) => {
-      const diff = this.targetPose[k] - this.currentPose[k];
-      this.currentPose[k] += Math.abs(diff) < 0.08 ? diff : diff * lerpFactor;
-    });
-    this.applyPoseToMainSkeleton(this.currentPose);
-
     if (this.useWorker && this.worker) {
-      if (!this.busy) {
-        this.busy = true;
-        this.lastStepSentAt = performance.now();
-        this.worker.postMessage({
-          type: 'STEP',
-          epoch: this.epoch,
-          dtSec,
-          pose: { ...this.currentPose },
-          fabricId: this.fabricId,
-        } as WorkerInMsg);
+      if (this.busy) {
+        this.pendingWorkerDt = Math.min(0.05, this.pendingWorkerDt + dtSec);
+        return;
       }
+      const stepDt = Math.min(0.04, dtSec + this.pendingWorkerDt);
+      this.pendingWorkerDt = 0;
+      const lerpFactor = Math.min(1, stepDt * 8.5);
+      (Object.keys(this.currentPose) as (keyof ArticulationState)[]).forEach((k) => {
+        const diff = this.targetPose[k] - this.currentPose[k];
+        this.currentPose[k] += Math.abs(diff) < 0.08 ? diff : diff * lerpFactor;
+      });
+      this.applyPoseToMainSkeleton(this.currentPose);
+      this.busy = true;
+      this.lastStepSentAt = performance.now();
+      this.worker.postMessage({
+        type: 'STEP',
+        epoch: this.epoch,
+        dtSec: stepDt,
+        pose: { ...this.currentPose },
+        fabricId: this.fabricId,
+      } as WorkerInMsg);
     } else {
+      const lerpFactor = Math.min(1, dtSec * 8.5);
+      (Object.keys(this.currentPose) as (keyof ArticulationState)[]).forEach((k) => {
+        const diff = this.targetPose[k] - this.currentPose[k];
+        this.currentPose[k] += Math.abs(diff) < 0.08 ? diff : diff * lerpFactor;
+      });
+      this.applyPoseToMainSkeleton(this.currentPose);
       this.fallbackSolver.setFabric(this.fabricId);
       this.fallbackSolver.setExactPose(this.currentPose);
       this.fallbackSolver.step(dtSec);

@@ -19,6 +19,9 @@ export interface SerializedAvatarInit {
   boneParents: number[];
   boneLocalMatrices: Float32Array; // 16 floats per bone
   inverseBindMatrices: Float32Array; // 16 floats per bone
+  bindMatrix: Float32Array;
+  bindMatrixInverse: Float32Array;
+  meshMatrixWorld: Float32Array;
 }
 
 export interface SerializedGarmentMesh {
@@ -81,10 +84,14 @@ function buildWorkerAvatar(data: SerializedAvatarInit): THREE.Group {
 
   const skeleton = new THREE.Skeleton(bones, ibms);
   const skMesh = new THREE.SkinnedMesh(geom, new THREE.MeshBasicMaterial());
-  for (const rb of rootBones) skMesh.add(rb);
-  skMesh.bind(skeleton);
+  const meshMat = new THREE.Matrix4().fromArray(data.meshMatrixWorld);
+  meshMat.decompose(skMesh.position, skMesh.quaternion, skMesh.scale);
   group.add(skMesh);
+  for (const rb of rootBones) group.add(rb);
   group.updateMatrixWorld(true);
+  const bindMat = new THREE.Matrix4().fromArray(data.bindMatrix);
+  skMesh.bind(skeleton, bindMat);
+  skMesh.bindMatrixInverse.fromArray(data.bindMatrixInverse);
   return group;
 }
 

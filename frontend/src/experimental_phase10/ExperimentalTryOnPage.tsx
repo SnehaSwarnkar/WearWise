@@ -8,7 +8,7 @@ import { addToCart } from '../api/cart';
 import { apiClient, devAuthHeaderProvider, getBodyApiBase } from '../api/client';
 import { fetchProductBySku, fetchProducts } from '../api/products';
 import { ARTICULATED_POSES } from './ArticulatedPoseLibrary';
-import { StrainRegionSummary } from './WeldedClothSolver';
+import { alignGarmentToAvatarFrame, StrainRegionSummary } from './WeldedClothSolver';
 import { ClothVisualizationMode, WorkerClothClient } from './WorkerClothClient';
 
 const BODY_ENGINE_BASE = getBodyApiBase();
@@ -493,139 +493,7 @@ export default function ExperimentalTryOnPage() {
         scene.add(avatarScene);
         scene.add(garmentScene);
 
-        avatarScene.updateMatrixWorld(true);
-        let neckBone: THREE.Object3D | null = null;
-        let chestBone: THREE.Object3D | null = null;
-        let spine03Bone: THREE.Object3D | null = null;
-        let upperArmL: THREE.Object3D | null = null;
-        let upperArmR: THREE.Object3D | null = null;
-        avatarScene.traverse((o) => {
-          if (o.name === 'neck01') neckBone = o;
-          if (o.name === 'spine01') chestBone = o;
-          if (o.name === 'spine03') spine03Bone = o;
-          if (o.name === 'upperarm01.L' || o.name === 'upperarm01L') upperArmL = o;
-          if (o.name === 'upperarm01.R' || o.name === 'upperarm01R') upperArmR = o;
-        });
-
-        // Align garment torso centerline (X/Z) and neckline height (Y) to the avatar's actual upper-torso skin bounds
-        if (neckBone || chestBone) {
-          const avAnchor = new THREE.Vector3();
-          const avChest = new THREE.Vector3();
-          const avWaist = new THREE.Vector3();
-          if (neckBone) (neckBone as THREE.Object3D).getWorldPosition(avAnchor);
-          if (chestBone) (chestBone as THREE.Object3D).getWorldPosition(avChest);
-          if (spine03Bone) (spine03Bone as THREE.Object3D).getWorldPosition(avWaist);
-
-          let torsoBandHalfW = 0.16;
-          if (upperArmL && upperArmR) {
-            const pL = new THREE.Vector3();
-            const pR = new THREE.Vector3();
-            (upperArmL as THREE.Object3D).getWorldPosition(pL);
-            (upperArmR as THREE.Object3D).getWorldPosition(pR);
-            torsoBandHalfW = Math.max(0.13, Math.min(0.20, pL.distanceTo(pR) * 0.42));
-          }
-
-          const targetAnchorXBase = neckBone ? avAnchor.x : avChest.x;
-          const targetAnchorY = neckBone ? avAnchor.y - 0.015 : avChest.y + 0.14;
-          const bandMinY = spine03Bone ? avWaist.y : (neckBone ? avAnchor.y - 0.34 : avChest.y - 0.18);
-          const bandMaxY = neckBone ? avAnchor.y - 0.04 : avChest.y + 0.08;
-
-          let avTorsoMinX = Infinity, avTorsoMaxX = -Infinity;
-          let avTorsoMinZ = Infinity, avTorsoMaxZ = -Infinity;
-          const vTmp = new THREE.Vector3();
-          avatarScene.traverse((o) => {
-            const m = o as THREE.Mesh;
-            if (m.isMesh && m.geometry?.attributes?.position) {
-              const posAttr = m.geometry.attributes.position;
-              for (let i = 0; i < posAttr.count; i++) {
-                vTmp.fromBufferAttribute(posAttr, i).applyMatrix4(m.matrixWorld);
-                if (
-                  vTmp.y >= bandMinY &&
-                  vTmp.y <= bandMaxY &&
-                  Math.abs(vTmp.x - targetAnchorXBase) <= torsoBandHalfW
-                ) {
-                  if (vTmp.x < avTorsoMinX) avTorsoMinX = vTmp.x;
-                  if (vTmp.x > avTorsoMaxX) avTorsoMaxX = vTmp.x;
-                  if (vTmp.z < avTorsoMinZ) avTorsoMinZ = vTmp.z;
-                  if (vTmp.z > avTorsoMaxZ) avTorsoMaxZ = vTmp.z;
-                }
-              }
-            }
-          });
-
-          const targetAnchorX =
-            Number.isFinite(avTorsoMinX) && Number.isFinite(avTorsoMaxX)
-              ? 0.5 * (avTorsoMinX + avTorsoMaxX)
-              : targetAnchorXBase;
-          const targetAnchorZ =
-            Number.isFinite(avTorsoMinZ) && Number.isFinite(avTorsoMaxZ)
-              ? 0.5 * (avTorsoMinZ + avTorsoMaxZ)
-              : chestBone
-                ? avChest.z + 0.03
-                : avAnchor.z + 0.03;
-
-          const collarBox = new THREE.Box3();
-          const fullGarmentBox = new THREE.Box3();
-          let hasCollar = false;
-          garmentScene.traverse((o) => {
-            const m = o as THREE.Mesh;
-            if (m.isMesh && m.geometry.attributes.position) {
-              m.geometry.computeBoundingBox();
-              if (m.geometry.boundingBox) {
-                fullGarmentBox.union(m.geometry.boundingBox);
-                if (m.name.includes('COLLAR')) {
-                  collarBox.union(m.geometry.boundingBox);
-                  hasCollar = true;
-                }
-              }
-            }
-          });
-
-          const gRef = new THREE.Vector3();
-          if (hasCollar) {
-            collarBox.getCenter(gRef);
-          } else {
-            fullGarmentBox.getCenter(gRef);
-            gRef.y = fullGarmentBox.max.y - 0.04;
-          }
-
-          // Measure garment torso Z-center at upper-chest band (excluding sleeves/pocket/collar offset)
-          const gBandMaxY = gRef.y - 0.05;
-          const gBandMinY = gRef.y - 0.25;
-          let gMinX = Infinity, gMaxX = -Infinity;
-          let gMinZ = Infinity, gMaxZ = -Infinity;
-          garmentScene.traverse((o) => {
-            const m = o as THREE.Mesh;
-            if (!m.isMesh || !m.geometry?.attributes?.position) return;
-            if (m.name.includes('SLEEVE') || m.name.includes('POCKET') || m.name.includes('COLLAR')) return;
-            const posAttr = m.geometry.attributes.position;
-            for (let i = 0; i < posAttr.count; i++) {
-              const px = posAttr.getX(i);
-              const py = posAttr.getY(i);
-              const pz = posAttr.getZ(i);
-              if (py >= gBandMinY && py <= gBandMaxY && Math.abs(px - gRef.x) <= 0.18) {
-                if (px < gMinX) gMinX = px;
-                if (px > gMaxX) gMaxX = px;
-                if (pz < gMinZ) gMinZ = pz;
-                if (pz > gMaxZ) gMaxZ = pz;
-              }
-            }
-          });
-
-          const gTorsoX = Number.isFinite(gMinX) && Number.isFinite(gMaxX) ? 0.5 * (gMinX + gMaxX) : gRef.x;
-          const gTorsoZ = Number.isFinite(gMinZ) && Number.isFinite(gMaxZ) ? 0.5 * (gMinZ + gMaxZ) : gRef.z;
-
-          const dx = targetAnchorX - gTorsoX;
-          const dy = targetAnchorY - gRef.y;
-          const dz = targetAnchorZ - gTorsoZ;
-
-          garmentScene.traverse((o) => {
-            const m = o as THREE.Mesh;
-            if (m.isMesh && m.geometry.attributes.position) {
-              m.geometry.translate(dx, dy, dz);
-            }
-          });
-        }
+        alignGarmentToAvatarFrame(avatarScene, garmentScene);
 
         await client.init(avatarScene, garmentScene);
         client.setFabric(fabricChoice);

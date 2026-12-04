@@ -538,6 +538,8 @@ export class WeldedClothSolver {
       `${Math.round(x * 2000)}_${Math.round(y * 2000)}_${Math.round(z * 2000)}`; // 0.5 mm weld grid
 
     garmentRoot.updateMatrixWorld(true);
+    // Ensure any non-identity garment world/local transform is baked into mesh geometry exactly once
+    bakeWorldTransformsIntoGeometry(garmentRoot);
     const gBox = new THREE.Box3().setFromObject(garmentRoot);
     const gHalfWidth = Number.isFinite(gBox.max.x - gBox.min.x) ? Math.max(0.18, (gBox.max.x - gBox.min.x) * 0.5) : 0.35;
     const gCenterX = Number.isFinite(gBox.min.x + gBox.max.x) ? 0.5 * (gBox.min.x + gBox.max.x) : 0.0;
@@ -547,34 +549,30 @@ export class WeldedClothSolver {
     const underarmY = gMaxY - Math.min(0.36, gSpanY * 0.52);
     const shoulderCapY = gMaxY - Math.min(0.24, gSpanY * 0.34);
     let shoulderAnchorX = Math.min(0.21, Math.max(0.14, gHalfWidth * 0.46));
-    const bUpL = this.bones.get('upperarm01.L');
-    const bUpR = this.bones.get('upperarm01.R');
-    if (bUpL && bUpR) {
-      const pL = new THREE.Vector3();
-      const pR = new THREE.Vector3();
-      bUpL.getWorldPosition(pL);
-      bUpR.getWorldPosition(pR);
-      const span = Math.abs(pL.x - pR.x) * 0.46;
+    const pUpL = new THREE.Vector3();
+    const pUpR = new THREE.Vector3();
+    const hasUpL = this.collider.getJointWorldPosByName('upperarm01.L', pUpL);
+    const hasUpR = this.collider.getJointWorldPosByName('upperarm01.R', pUpR);
+    if (hasUpL && hasUpR) {
+      const span = Math.abs(pUpL.x - pUpR.x) * 0.46;
       if (span > 0.11 && span < 0.28) shoulderAnchorX = span;
     }
     const sleeveBlendWidth = Math.max(0.085, shoulderAnchorX * 0.58);
 
     // Rest arm bone segment positions for geometry-aware sleeve & deltoid crown detection
     const armSegs: { L?: { a: THREE.Vector3; b: THREE.Vector3 }; R?: { a: THREE.Vector3; b: THREE.Vector3 } } = {};
-    const bLoL = this.bones.get('lowerarm01.L');
-    const bLoR = this.bones.get('lowerarm01.R');
+    const pLoL = new THREE.Vector3();
+    const pLoR = new THREE.Vector3();
+    const hasLoL = this.collider.getJointWorldPosByName('lowerarm01.L', pLoL);
+    const hasLoR = this.collider.getJointWorldPosByName('lowerarm01.R', pLoR);
     let armCrownY = underarmY + (gMaxY - underarmY) * 0.48;
-    if (bUpL && bLoL) {
-      const a = new THREE.Vector3(), b = new THREE.Vector3();
-      bUpL.getWorldPosition(a); bLoL.getWorldPosition(b);
-      armSegs.L = { a, b };
-      armCrownY = a.y - 0.005;
+    if (hasUpL && hasLoL) {
+      armSegs.L = { a: pUpL.clone(), b: pLoL.clone() };
+      armCrownY = pUpL.y - 0.005;
     }
-    if (bUpR && bLoR) {
-      const a = new THREE.Vector3(), b = new THREE.Vector3();
-      bUpR.getWorldPosition(a); bLoR.getWorldPosition(b);
-      armSegs.R = { a, b };
-      if (!bUpL) armCrownY = a.y - 0.005;
+    if (hasUpR && hasLoR) {
+      armSegs.R = { a: pUpR.clone(), b: pLoR.clone() };
+      if (!hasUpL) armCrownY = pUpR.y - 0.005;
     }
     const distToSeg = (px: number, py: number, pz: number, a: THREE.Vector3, b: THREE.Vector3): number => {
       const abx = b.x - a.x, aby = b.y - a.y, abz = b.z - a.z;
@@ -1030,14 +1028,18 @@ export class WeldedClothSolver {
       this.deltaArmR.identity();
     }
     const bShL = this.bones.get('shoulder01.L');
-    if (bShL && this.hasShoulderLRest) {
+    if (bShL && this.hasShoulderLRest && !this.collider.isOffsetRig()) {
       this.deltaShoulderL.multiplyMatrices(bShL.matrixWorld, this.restShoulderLInv);
+    } else if (this.collider.isOffsetRig()) {
+      this.deltaShoulderL.copy(this.deltaTorsoUpper);
     } else {
       this.deltaShoulderL.copy(this.deltaArmL);
     }
     const bShR = this.bones.get('shoulder01.R');
-    if (bShR && this.hasShoulderRRest) {
+    if (bShR && this.hasShoulderRRest && !this.collider.isOffsetRig()) {
       this.deltaShoulderR.multiplyMatrices(bShR.matrixWorld, this.restShoulderRInv);
+    } else if (this.collider.isOffsetRig()) {
+      this.deltaShoulderR.copy(this.deltaTorsoUpper);
     } else {
       this.deltaShoulderR.copy(this.deltaArmR);
     }
@@ -1268,7 +1270,7 @@ export class WeldedClothSolver {
           // yield distal sleeve cuffs smoothly when the elbow flexes forward into the cuff.
           const elbowFlex = side > 0 ? this.currentPose.elbowFlexL : this.currentPose.elbowFlexR;
           const cuffYield =
-            elbowFlex > 5 && armRatio > 0.6
+            !this.collider.isOffsetRig() && elbowFlex > 5 && armRatio > 0.6
               ? Math.max(0.28, 1.0 - (elbowFlex / 90) * 0.72 * ((armRatio - 0.6) / 0.4))
               : 1.0;
           const pull = (0.032 + this.fabric.recoveryStiffness * 0.070) * blend * cuffYield;
@@ -1566,4 +1568,269 @@ export class WeldedClothSolver {
       tunnelingIncidents: this.lastTunneling,
     };
   }
+}
+
+function isMatrixNearlyIdentity(m: THREE.Matrix4): boolean {
+  const e = m.elements;
+  const id = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
+  for (let i = 0; i < 16; i++) {
+    if (Math.abs(e[i] - id[i]) > 1e-5) return false;
+  }
+  return true;
+}
+
+function bakeWorldTransformsIntoGeometry(root: THREE.Object3D): void {
+  root.updateMatrixWorld(true);
+  let hasNonIdentity = false;
+  root.traverse((o) => {
+    const m = o as THREE.Mesh;
+    if (m.isMesh && m.geometry?.attributes?.position && !isMatrixNearlyIdentity(m.matrixWorld)) {
+      hasNonIdentity = true;
+    }
+  });
+  if (!hasNonIdentity) return;
+
+  root.traverse((o) => {
+    const m = o as THREE.Mesh;
+    if (m.isMesh && m.geometry?.attributes?.position && !isMatrixNearlyIdentity(m.matrixWorld)) {
+      m.geometry.applyMatrix4(m.matrixWorld);
+      m.geometry.computeBoundingBox();
+    }
+  });
+  root.traverse((o) => {
+    o.position.set(0, 0, 0);
+    o.rotation.set(0, 0, 0);
+    o.scale.set(1, 1, 1);
+  });
+  root.updateMatrixWorld(true);
+}
+
+/**
+ * Aligns garment meshes cleanly onto the avatar's anatomical upper-torso frame in world space.
+ * Handles both normal skeletons and offset-pivot GLB rigs (using skin-weighted centroids when
+ * bone origins lie outside the skin mesh) and bakes any non-identity garment node transforms once.
+ */
+export function alignGarmentToAvatarFrame(avatarRoot: THREE.Object3D, garmentRoot: THREE.Object3D): void {
+  avatarRoot.updateMatrixWorld(true);
+  bakeWorldTransformsIntoGeometry(garmentRoot);
+
+  let skMesh: THREE.SkinnedMesh | null = null;
+  let neckBone: THREE.Object3D | null = null;
+  let chestBone: THREE.Object3D | null = null;
+  let spine03Bone: THREE.Object3D | null = null;
+  let upperArmL: THREE.Object3D | null = null;
+  let upperArmR: THREE.Object3D | null = null;
+
+  avatarRoot.traverse((o) => {
+    if ((o as THREE.SkinnedMesh).isSkinnedMesh && (o as THREE.SkinnedMesh).skeleton && !skMesh) {
+      skMesh = o as THREE.SkinnedMesh;
+    }
+    if (o.name === 'neck01') neckBone = o;
+    if (o.name === 'spine01') chestBone = o;
+    if (o.name === 'spine03') spine03Bone = o;
+    if (o.name === 'upperarm01.L' || o.name === 'upperarm01L') upperArmL = o;
+    if (o.name === 'upperarm01.R' || o.name === 'upperarm01R') upperArmR = o;
+  });
+
+  if (!neckBone && !chestBone) return;
+
+  // Compute skin-weighted anatomical centroids & joint-seam rings when bone origins lie outside the skin mesh
+  const skinCentroids = new Map<string, THREE.Vector3>();
+  if (skMesh) {
+    const sk = (skMesh as THREE.SkinnedMesh).skeleton;
+    const geom = (skMesh as THREE.SkinnedMesh).geometry;
+    const pos = geom.attributes.position;
+    const jnt = geom.attributes.skinIndex;
+    const wgt = geom.attributes.skinWeight;
+    if (pos && jnt && wgt && sk) {
+      const boneIdxByName = new Map<string, number>();
+      for (let bi = 0; bi < sk.bones.length; bi++) {
+        boneIdxByName.set(sk.bones[bi].name, bi);
+      }
+      const seamSpec: Record<string, string[]> = {
+        neck01: ['spine01'],
+        'upperarm01.L': ['shoulder01.L', 'clavicle.L', 'spine01', 'spine02'],
+        'upperarm01.R': ['shoulder01.R', 'clavicle.R', 'spine01', 'spine02'],
+      };
+      const seamLookup = new Map<number, Set<number>>();
+      const seamSums = new Map<number, [number, number, number, number]>();
+      for (const [bName, pNames] of Object.entries(seamSpec)) {
+        const bi = boneIdxByName.get(bName) ?? boneIdxByName.get(bName.replace(/\./g, ''));
+        if (bi === undefined) continue;
+        const pSet = new Set<number>();
+        for (const pn of pNames) {
+          const pi = boneIdxByName.get(pn) ?? boneIdxByName.get(pn.replace(/\./g, ''));
+          if (pi !== undefined) pSet.add(pi);
+        }
+        if (pSet.size > 0) {
+          seamLookup.set(bi, pSet);
+          seamSums.set(bi, [0, 0, 0, 0]);
+        }
+      }
+      const sums = sk.bones.map(() => [0, 0, 0, 0]);
+      const vW = new THREE.Vector3();
+      for (let i = 0; i < pos.count; i++) {
+        vW.fromBufferAttribute(pos, i).applyMatrix4((skMesh as THREE.SkinnedMesh).matrixWorld);
+        const jb = i * 4;
+        for (let k = 0; k < 4; k++) {
+          const w = wgt.array[jb + k];
+          if (w <= 0.05) continue;
+          const bi = jnt.array[jb + k];
+          if (bi >= 0 && bi < sk.bones.length) {
+            sums[bi][0] += vW.x * w;
+            sums[bi][1] += vW.y * w;
+            sums[bi][2] += vW.z * w;
+            sums[bi][3] += w;
+          }
+        }
+        for (const [bi, pSet] of seamLookup.entries()) {
+          let wb = 0;
+          let wp = 0;
+          for (let k = 0; k < 4; k++) {
+            const j = jnt.array[jb + k];
+            const w = wgt.array[jb + k];
+            if (j === bi) wb += w;
+            else if (pSet.has(j)) wp += w;
+          }
+          const wt = Math.min(wb, wp);
+          if (wt > 0.05) {
+            const s = seamSums.get(bi)!;
+            s[0] += vW.x * wt;
+            s[1] += vW.y * wt;
+            s[2] += vW.z * wt;
+            s[3] += wt;
+          }
+        }
+      }
+      for (let bi = 0; bi < sk.bones.length; bi++) {
+        const ss = seamSums.get(bi);
+        const [sx, sy, sz, sw] = ss && ss[3] > 0 ? ss : sums[bi];
+        if (sw > 0) {
+          skinCentroids.set(sk.bones[bi].name, new THREE.Vector3(sx / sw, sy / sw, sz / sw));
+        }
+      }
+    }
+  }
+
+  const resolveJointPos = (bone: THREE.Object3D | null, fallbackName: string, out: THREE.Vector3): boolean => {
+    if (!bone) return false;
+    bone.getWorldPosition(out);
+    const sc = skinCentroids.get(bone.name) || skinCentroids.get(fallbackName);
+    if (sc && out.distanceTo(sc) > 0.14) {
+      out.copy(sc);
+    }
+    return true;
+  };
+
+  const avAnchor = new THREE.Vector3();
+  const avChest = new THREE.Vector3();
+  const avWaist = new THREE.Vector3();
+  const hasNeck = resolveJointPos(neckBone, 'neck01', avAnchor);
+  const hasChest = resolveJointPos(chestBone, 'spine01', avChest);
+  const hasWaist = resolveJointPos(spine03Bone, 'spine03', avWaist);
+
+  let torsoBandHalfW = 0.16;
+  const pL = new THREE.Vector3();
+  const pR = new THREE.Vector3();
+  if (resolveJointPos(upperArmL, 'upperarm01.L', pL) && resolveJointPos(upperArmR, 'upperarm01.R', pR)) {
+    torsoBandHalfW = Math.max(0.13, Math.min(0.20, pL.distanceTo(pR) * 0.42));
+  }
+
+  const targetAnchorXBase = hasNeck ? avAnchor.x : avChest.x;
+  const targetAnchorY = hasNeck ? avAnchor.y - 0.015 : avChest.y + 0.14;
+  const bandMinY = hasWaist ? avWaist.y : hasNeck ? avAnchor.y - 0.34 : avChest.y - 0.18;
+  const bandMaxY = hasNeck ? avAnchor.y - 0.04 : avChest.y + 0.08;
+
+  let avTorsoMinX = Infinity;
+  let avTorsoMaxX = -Infinity;
+  let avTorsoMinZ = Infinity;
+  let avTorsoMaxZ = -Infinity;
+  const vTmp = new THREE.Vector3();
+  avatarRoot.traverse((o) => {
+    const m = o as THREE.Mesh;
+    if (!m.isMesh || !m.geometry?.attributes?.position) return;
+    const posAttr = m.geometry.attributes.position;
+    for (let i = 0; i < posAttr.count; i++) {
+      vTmp.fromBufferAttribute(posAttr, i).applyMatrix4(m.matrixWorld);
+      if (vTmp.y >= bandMinY && vTmp.y <= bandMaxY && Math.abs(vTmp.x - targetAnchorXBase) <= torsoBandHalfW) {
+        if (vTmp.x < avTorsoMinX) avTorsoMinX = vTmp.x;
+        if (vTmp.x > avTorsoMaxX) avTorsoMaxX = vTmp.x;
+        if (vTmp.z < avTorsoMinZ) avTorsoMinZ = vTmp.z;
+        if (vTmp.z > avTorsoMaxZ) avTorsoMaxZ = vTmp.z;
+      }
+    }
+  });
+
+  const targetAnchorX =
+    Number.isFinite(avTorsoMinX) && Number.isFinite(avTorsoMaxX)
+      ? 0.5 * (avTorsoMinX + avTorsoMaxX)
+      : targetAnchorXBase;
+  const targetAnchorZ =
+    Number.isFinite(avTorsoMinZ) && Number.isFinite(avTorsoMaxZ)
+      ? 0.5 * (avTorsoMinZ + avTorsoMaxZ)
+      : (hasChest ? avChest.z : avAnchor.z) + 0.03;
+
+  const collarBox = new THREE.Box3();
+  const fullGarmentBox = new THREE.Box3();
+  let hasCollar = false;
+  garmentRoot.traverse((o) => {
+    const m = o as THREE.Mesh;
+    if (m.isMesh && m.geometry?.attributes?.position) {
+      m.geometry.computeBoundingBox();
+      if (m.geometry.boundingBox) {
+        fullGarmentBox.union(m.geometry.boundingBox);
+        if (m.name.includes('COLLAR')) {
+          collarBox.union(m.geometry.boundingBox);
+          hasCollar = true;
+        }
+      }
+    }
+  });
+
+  const gRef = new THREE.Vector3();
+  if (hasCollar) {
+    collarBox.getCenter(gRef);
+  } else {
+    fullGarmentBox.getCenter(gRef);
+    gRef.y = fullGarmentBox.max.y - 0.04;
+  }
+
+  const gBandMaxY = gRef.y - 0.05;
+  const gBandMinY = gRef.y - 0.25;
+  let gMinX = Infinity;
+  let gMaxX = -Infinity;
+  let gMinZ = Infinity;
+  let gMaxZ = -Infinity;
+  garmentRoot.traverse((o) => {
+    const m = o as THREE.Mesh;
+    if (!m.isMesh || !m.geometry?.attributes?.position) return;
+    if (m.name.includes('SLEEVE') || m.name.includes('POCKET') || m.name.includes('COLLAR')) return;
+    const posAttr = m.geometry.attributes.position;
+    for (let i = 0; i < posAttr.count; i++) {
+      const px = posAttr.getX(i);
+      const py = posAttr.getY(i);
+      const pz = posAttr.getZ(i);
+      if (py >= gBandMinY && py <= gBandMaxY && Math.abs(px - gRef.x) <= 0.18) {
+        if (px < gMinX) gMinX = px;
+        if (px > gMaxX) gMaxX = px;
+        if (pz < gMinZ) gMinZ = pz;
+        if (pz > gMaxZ) gMaxZ = pz;
+      }
+    }
+  });
+
+  const gTorsoX = Number.isFinite(gMinX) && Number.isFinite(gMaxX) ? 0.5 * (gMinX + gMaxX) : gRef.x;
+  const gTorsoZ = Number.isFinite(gMinZ) && Number.isFinite(gMaxZ) ? 0.5 * (gMinZ + gMaxZ) : gRef.z;
+
+  const dx = targetAnchorX - gTorsoX;
+  const dy = targetAnchorY - gRef.y;
+  const dz = targetAnchorZ - gTorsoZ;
+
+  garmentRoot.traverse((o) => {
+    const m = o as THREE.Mesh;
+    if (m.isMesh && m.geometry?.attributes?.position) {
+      m.geometry.translate(dx, dy, dz);
+      m.geometry.computeBoundingBox();
+    }
+  });
 }

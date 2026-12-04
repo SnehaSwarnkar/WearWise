@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import * as THREE from 'three';
-import { WeldedClothSolver } from '../WeldedClothSolver';
+import { alignGarmentToAvatarFrame, WeldedClothSolver } from '../WeldedClothSolver';
 import { ARTICULATED_POSES } from '../ArticulatedPoseLibrary';
 
 function buildMockRiggedAvatar(): THREE.Group {
@@ -294,5 +294,85 @@ describe('WeldedClothSolver (Phase 10.4-10.7)', () => {
     for (let i = 0; i < 90; i++) solver.step(1 / 60);
     const p6TopCuffY = (mesh.geometry.attributes.position as THREE.BufferAttribute).getY(5);
     expect(p6TopCuffY).toBeLessThan(p3TopCuffY - 0.10);
+  });
+
+  it('tracks offset-pivot bone landmarks and applies world/bind transforms exactly once during alignment and collision', () => {
+    const group = new THREE.Group();
+    const root = new THREE.Bone();
+    root.name = 'root';
+    const spine01 = new THREE.Bone();
+    spine01.name = 'spine01';
+    spine01.position.set(0, 1.25, -0.95);
+    root.add(spine01);
+    const neck01 = new THREE.Bone();
+    neck01.name = 'neck01';
+    neck01.position.set(0, 0.28, 0.02); // Bone origin displaced ~0.85m behind body & +14cm high vs skin
+    spine01.add(neck01);
+    const upL = new THREE.Bone();
+    upL.name = 'upperarm01.L';
+    upL.position.set(0.02, 0.04, 0.03);
+    spine01.add(upL);
+    const loL = new THREE.Bone();
+    loL.name = 'lowerarm01.L';
+    loL.position.set(0.40, -0.50, 0.10);
+    upL.add(loL);
+    const upR = new THREE.Bone();
+    upR.name = 'upperarm01.R';
+    upR.position.set(-0.02, 0.04, 0.03);
+    spine01.add(upR);
+
+    // Subdivided skin torso centered near y=1.22, z=-0.09 (neck vertices inside |x|<0.10), weighted cleanly to bones
+    const geom = new THREE.BoxGeometry(0.32, 0.34, 0.18, 4, 4, 2);
+    geom.translate(0, 1.22, -0.09);
+    const posAttr = geom.attributes.position;
+    const skinIdx = new Uint16Array(posAttr.count * 4);
+    const skinWgt = new Float32Array(posAttr.count * 4);
+    for (let i = 0; i < posAttr.count; i++) {
+      const y = posAttr.getY(i);
+      const x = posAttr.getX(i);
+      if (y > 1.32 && Math.abs(x) < 0.10) {
+        skinIdx[i * 4] = 2; // neck01
+      } else if (x > 0.12) {
+        skinIdx[i * 4] = 3; // upperarm01.L
+      } else if (x < -0.12) {
+        skinIdx[i * 4] = 5; // upperarm01.R
+      } else {
+        skinIdx[i * 4] = 1; // spine01
+      }
+      skinWgt[i * 4] = 1.0;
+    }
+    geom.setAttribute('skinIndex', new THREE.BufferAttribute(skinIdx, 4));
+    geom.setAttribute('skinWeight', new THREE.BufferAttribute(skinWgt, 4));
+
+    const skMesh = new THREE.SkinnedMesh(geom, new THREE.MeshBasicMaterial());
+    // Apply non-identity mesh scale/offset to verify bindMatrix + matrixWorld are applied exactly once
+    skMesh.position.set(0, 0.02, 0);
+    skMesh.scale.setScalar(1.0);
+    group.add(skMesh);
+    group.add(root);
+    group.updateMatrixWorld(true);
+    const skeleton = new THREE.Skeleton([root, spine01, neck01, upL, loL, upR]);
+    skMesh.bind(skeleton);
+
+    const garment = buildMockTwoPanelGarment();
+    garment.position.set(0.25, 0.15, 0.30); // Must be baked once & centered on anatomical torso, not z=-0.95 bone origin
+    alignGarmentToAvatarFrame(group, garment);
+
+    expect(garment.position.length()).toBeLessThan(1e-5);
+    const collar = garment.getObjectByName('PANEL-COLLAR-RIB') as THREE.Mesh;
+    collar.geometry.computeBoundingBox();
+    const collarCenter = new THREE.Vector3();
+    collar.geometry.boundingBox!.getCenter(collarCenter);
+    expect(collarCenter.z).toBeGreaterThan(-0.20);
+    expect(collarCenter.y).toBeLessThan(1.44);
+
+    const solver = new WeldedClothSolver();
+    solver.bindAvatar(group);
+    solver.bindGarment(garment);
+    expect((solver as any).collider.isOffsetRig()).toBe(true);
+    const resolvedNeck = new THREE.Vector3();
+    expect((solver as any).collider.getJointWorldPosByName('neck01', resolvedNeck)).toBe(true);
+    expect(resolvedNeck.z).toBeGreaterThan(-0.20);
+    expect((solver as any).collider.getCapsuleCount()).toBeGreaterThan(0);
   });
 });

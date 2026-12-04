@@ -37,8 +37,23 @@ const CELL_SIZE = 0.055; // 5.5 cm spatial hash cell
 
 export class AnatomicalCollider {
   private skeleton: THREE.Skeleton | null = null;
+  private skinnedMesh: THREE.SkinnedMesh | null = null;
   private bindMatrix = new THREE.Matrix4();
   private bindMatrixInverse = new THREE.Matrix4();
+  private postSkinMatrix = new THREE.Matrix4();
+  private hasPostSkinTransform = false;
+
+  private restBoneWorldInv: THREE.Matrix4[] = [];
+  private restJointWorld: THREE.Vector3[] = [];
+  private useSkinJointAnchor: Uint8Array = new Uint8Array(0);
+  private boneIndexMap = new Map<THREE.Bone, number>();
+  private tmpJointMat = new THREE.Matrix4();
+  private restWidthScale = 1.0;
+  private isOffsetArmRig = false;
+  private restElbowAnchorL = new THREE.Vector3();
+  private restElbowAnchorR = new THREE.Vector3();
+  private bUpperLIdx = -1;
+  private bUpperRIdx = -1;
 
   // Bone references for anatomical capsules
   private bPelvisL: THREE.Bone | null = null;
@@ -110,9 +125,13 @@ export class AnatomicalCollider {
   private closestSample = { found: false, signedDist: 0, nx: 0, ny: 0, nz: 0 };
 
   public bind(skMesh: THREE.SkinnedMesh): void {
+    this.skinnedMesh = skMesh;
     this.skeleton = skMesh.skeleton;
+    skMesh.updateMatrixWorld(true);
     this.bindMatrix.copy(skMesh.bindMatrix);
     this.bindMatrixInverse.copy(skMesh.bindMatrixInverse);
+    this.postSkinMatrix.multiplyMatrices(skMesh.matrixWorld, this.bindMatrixInverse);
+    this.hasPostSkinTransform = !this.isNearlyIdentity(this.postSkinMatrix);
 
     const findBone = (name: string) => {
       const clean = name.replace(/\./g, '');
@@ -140,23 +159,210 @@ export class AnatomicalCollider {
     this.bWristL = findBone('wrist.L');
     this.bWristR = findBone('wrist.R');
 
-    this.initUpperBodyMesh(skMesh.geometry);
+    this.initBoneJointAnchors(skMesh);
+    this.initUpperBodyMesh(skMesh);
+    // Measure restWidthScale from upperarm01 weighted centroids (deltoid breadth) rather than medial seam rings
+    // so capsule radii match true arm/shoulder girth across both standard and offset-pivot rigs.
+    let restShoulderSpan = 0.36;
+    if (this.bUpperL && this.bUpperR) {
+      const idxL = this.boneIndexMap.get(this.bUpperL);
+      const idxR = this.boneIndexMap.get(this.bUpperR);
+      if (idxL !== undefined && idxR !== undefined && this.isOffsetArmRig) {
+        // Estimate outer deltoid breadth from upper-arm skin centroid spacing
+        restShoulderSpan = Math.max(0.35, this.restJointWorld[idxL].distanceTo(this.restJointWorld[idxR]) * 1.21);
+      } else {
+        this.getJointWorldPos(this.bUpperL, this.tmpA);
+        this.getJointWorldPos(this.bUpperR, this.tmpB);
+        restShoulderSpan = Math.max(0.24, this.tmpA.distanceTo(this.tmpB));
+      }
+    }
+    this.restWidthScale = Math.max(0.76, Math.min(1.30, restShoulderSpan / 0.36));
+    this.bUpperLIdx = this.bUpperL ? (this.boneIndexMap.get(this.bUpperL) ?? -1) : -1;
+    this.bUpperRIdx = this.bUpperR ? (this.boneIndexMap.get(this.bUpperR) ?? -1) : -1;
+    const lowerLIdx = this.bLowerL ? (this.boneIndexMap.get(this.bLowerL) ?? -1) : -1;
+    const lowerRIdx = this.bLowerR ? (this.boneIndexMap.get(this.bLowerR) ?? -1) : -1;
+    this.isOffsetArmRig =
+      (this.bUpperLIdx >= 0 && this.useSkinJointAnchor[this.bUpperLIdx] === 1) ||
+      (lowerLIdx >= 0 && this.useSkinJointAnchor[lowerLIdx] === 1);
+    if (this.isOffsetArmRig) {
+      let span = 0.36;
+      if (this.bUpperLIdx >= 0 && this.bUpperRIdx >= 0) {
+        span = Math.max(0.30, this.restJointWorld[this.bUpperLIdx].distanceTo(this.restJointWorld[this.bUpperRIdx]));
+      }
+      this.restWidthScale = Math.max(0.92, Math.min(1.30, span / 0.34));
+    }
+    if (this.bUpperL && this.bLowerL) {
+      this.getJointWorldPos(this.bUpperL, this.tmpA);
+      this.getJointWorldPos(this.bLowerL, this.tmpB);
+      this.restElbowAnchorL.copy(this.tmpA).lerp(this.tmpB, this.isOffsetArmRig ? 0.92 : 1.0);
+    }
+    if (this.bUpperR && this.bLowerR) {
+      this.getJointWorldPos(this.bUpperR, this.tmpA);
+      this.getJointWorldPos(this.bLowerR, this.tmpB);
+      this.restElbowAnchorR.copy(this.tmpA).lerp(this.tmpB, this.isOffsetArmRig ? 0.92 : 1.0);
+    }
     this.updatePoseGeometry();
   }
 
-  private initUpperBodyMesh(geom: THREE.BufferGeometry): void {
+  private isNearlyIdentity(m: THREE.Matrix4): boolean {
+    const e = m.elements;
+    const id = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
+    for (let i = 0; i < 16; i++) {
+      if (Math.abs(e[i] - id[i]) > 1e-5) return false;
+    }
+    return true;
+  }
+
+  private initBoneJointAnchors(skMesh: THREE.SkinnedMesh): void {
+    const skel = this.skeleton;
+    if (!skel) return;
+    const bones = skel.bones;
+    const nBones = bones.length;
+    this.boneIndexMap.clear();
+    this.restBoneWorldInv = new Array(nBones);
+    this.restJointWorld = new Array(nBones);
+    this.useSkinJointAnchor = new Uint8Array(nBones);
+
+    const sums = Array.from({ length: nBones }, () => [0, 0, 0, 0]);
+    const pos = skMesh.geometry.attributes.position;
+    const jnt = skMesh.geometry.attributes.skinIndex;
+    const wgt = skMesh.geometry.attributes.skinWeight;
+    const vW = new THREE.Vector3();
+
+    const boneIdxByName = new Map<string, number>();
+    for (let bi = 0; bi < nBones; bi++) {
+      boneIdxByName.set(bones[bi].name, bi);
+    }
+
+    // Joint-seam pairs [boneName, parentBones[]] identify true anatomical articulation centers
+    // (collar base, glenohumeral socket, elbow hinge, wrist) rather than mid-segment centroids.
+    const seamSpec: Record<string, string[]> = {
+      neck01: ['spine01'],
+      'upperarm01.L': ['shoulder01.L', 'clavicle.L', 'spine01', 'spine02'],
+      'upperarm01.R': ['shoulder01.R', 'clavicle.R', 'spine01', 'spine02'],
+      'lowerarm01.L': ['upperarm02.L', 'upperarm01.L'],
+      'lowerarm01.R': ['upperarm02.R', 'upperarm01.R'],
+      'wrist.L': ['lowerarm02.L', 'lowerarm01.L'],
+      'wrist.R': ['lowerarm02.R', 'lowerarm01.R'],
+    };
+    const seamSums = new Map<number, [number, number, number, number]>();
+    const seamLookup = new Map<number, Set<number>>();
+    for (const [bName, pNames] of Object.entries(seamSpec)) {
+      const cleanB = bName.replace(/\./g, '');
+      const bi = boneIdxByName.get(bName) ?? boneIdxByName.get(cleanB);
+      if (bi === undefined) continue;
+      const pSet = new Set<number>();
+      for (const pn of pNames) {
+        const pi = boneIdxByName.get(pn) ?? boneIdxByName.get(pn.replace(/\./g, ''));
+        if (pi !== undefined) pSet.add(pi);
+      }
+      if (pSet.size > 0) {
+        seamLookup.set(bi, pSet);
+        seamSums.set(bi, [0, 0, 0, 0]);
+      }
+    }
+
+    if (pos && jnt && wgt) {
+      for (let i = 0; i < pos.count; i++) {
+        vW.fromBufferAttribute(pos, i).applyMatrix4(skMesh.matrixWorld);
+        const jBase = i * 4;
+        for (let k = 0; k < 4; k++) {
+          const w = wgt.array[jBase + k];
+          if (w <= 0.05) continue;
+          const bi = jnt.array[jBase + k];
+          if (bi >= 0 && bi < nBones) {
+            sums[bi][0] += vW.x * w;
+            sums[bi][1] += vW.y * w;
+            sums[bi][2] += vW.z * w;
+            sums[bi][3] += w;
+          }
+        }
+        if (seamLookup.size > 0) {
+          for (const [bi, pSet] of seamLookup.entries()) {
+            let wb = 0;
+            let wp = 0;
+            for (let k = 0; k < 4; k++) {
+              const j = jnt.array[jBase + k];
+              const w = wgt.array[jBase + k];
+              if (j === bi) wb += w;
+              else if (pSet.has(j)) wp += w;
+            }
+            const wt = Math.min(wb, wp);
+            if (wt > 0.05) {
+              const s = seamSums.get(bi)!;
+              s[0] += vW.x * wt;
+              s[1] += vW.y * wt;
+              s[2] += vW.z * wt;
+              s[3] += wt;
+            }
+          }
+        }
+      }
+    }
+
+    const originW = new THREE.Vector3();
+    for (let bi = 0; bi < nBones; bi++) {
+      const bone = bones[bi];
+      this.boneIndexMap.set(bone, bi);
+      bone.getWorldPosition(originW);
+      this.restBoneWorldInv[bi] = bone.matrixWorld.clone().invert();
+      const ss = seamSums.get(bi);
+      const [sx, sy, sz, sw] = ss && ss[3] > 0 ? ss : sums[bi];
+      if (sw > 0) {
+        const anchor = new THREE.Vector3(sx / sw, sy / sw, sz / sw);
+        this.restJointWorld[bi] = anchor;
+        // When a GLB rig exports bone pivot origins far outside the skin mesh (e.g. ~0.85 m offset on static Anny GLBs),
+        // track the skin-weighted anatomical landmark via LBS delta transform instead of the displaced bone origin.
+        this.useSkinJointAnchor[bi] = originW.distanceTo(anchor) > 0.14 ? 1 : 0;
+      } else {
+        this.restJointWorld[bi] = originW.clone();
+        this.useSkinJointAnchor[bi] = 0;
+      }
+    }
+  }
+
+  /**
+   * Returns live posed world position for a bone's anatomical joint center.
+   * For offset-pivot rigs, transports the skin-weighted rest landmark by bone.matrixWorld * restBoneInv.
+   */
+  public getJointWorldPos(bone: THREE.Bone | null, out: THREE.Vector3): THREE.Vector3 {
+    if (!bone) return out.set(0, 0, 0);
+    const bi = this.boneIndexMap.get(bone);
+    if (bi !== undefined && this.useSkinJointAnchor[bi]) {
+      this.tmpJointMat.multiplyMatrices(bone.matrixWorld, this.restBoneWorldInv[bi]);
+      return out.copy(this.restJointWorld[bi]).applyMatrix4(this.tmpJointMat);
+    }
+    return bone.getWorldPosition(out);
+  }
+
+  public getJointWorldPosByName(boneName: string, out: THREE.Vector3): boolean {
+    if (!this.skeleton) return false;
+    const clean = boneName.replace(/\./g, '');
+    const bone = this.skeleton.bones.find((b) => b.name === boneName || b.name === clean) || null;
+    if (!bone) return false;
+    this.getJointWorldPos(bone, out);
+    return true;
+  }
+
+  private initUpperBodyMesh(skMesh: THREE.SkinnedMesh): void {
+    const geom = skMesh.geometry;
     const pos = geom.attributes.position;
     const jnt = geom.attributes.skinIndex;
     const wgt = geom.attributes.skinWeight;
     const idx = geom.index;
     if (!pos || !jnt || !wgt || !idx) return;
 
+    const hasBind = !this.isNearlyIdentity(this.bindMatrix);
+    const vWorld = new THREE.Vector3();
+    const vBound = new THREE.Vector3();
+
     const totalV = pos.count;
-    let maxY = 1.56;
+    let maxY = -Infinity;
     for (let i = 0; i < totalV; i++) {
-      const y = pos.getY(i);
-      if (y > maxY) maxY = y;
+      vWorld.fromBufferAttribute(pos, i).applyMatrix4(skMesh.matrixWorld);
+      if (vWorld.y > maxY) maxY = vWorld.y;
     }
+    if (!Number.isFinite(maxY) || maxY <= 0.1) maxY = 1.56;
     this.maxAvatarY = maxY;
     const minKeepY = maxY * 0.34; // Include thighs/pelvis/hem cleanly for boxy & longer tops
     const maxKeepY = maxY * 0.94;
@@ -164,11 +370,10 @@ export class AnatomicalCollider {
     const oldToNew = new Int32Array(totalV).fill(-1);
     const keepVerts: number[] = [];
 
-    // Filter to garment-relevant upper-body vertices scaled to avatar stature
+    // Filter to garment-relevant upper-body vertices in world coordinates scaled to avatar stature
     for (let i = 0; i < totalV; i++) {
-      const vx = pos.getX(i);
-      const vy = pos.getY(i);
-      if (vy >= minKeepY && vy <= maxKeepY && Math.abs(vx) <= maxKeepX) {
+      vWorld.fromBufferAttribute(pos, i).applyMatrix4(skMesh.matrixWorld);
+      if (vWorld.y >= minKeepY && vWorld.y <= maxKeepY && Math.abs(vWorld.x) <= maxKeepX) {
         oldToNew[i] = keepVerts.length;
         keepVerts.push(i);
       }
@@ -182,9 +387,16 @@ export class AnatomicalCollider {
 
     for (let ni = 0; ni < this.upperVertCount; ni++) {
       const oi = keepVerts[ni];
-      this.restPos[ni * 3] = pos.getX(oi);
-      this.restPos[ni * 3 + 1] = pos.getY(oi);
-      this.restPos[ni * 3 + 2] = pos.getZ(oi);
+      if (hasBind) {
+        vBound.fromBufferAttribute(pos, oi).applyMatrix4(this.bindMatrix);
+        this.restPos[ni * 3] = vBound.x;
+        this.restPos[ni * 3 + 1] = vBound.y;
+        this.restPos[ni * 3 + 2] = vBound.z;
+      } else {
+        this.restPos[ni * 3] = pos.getX(oi);
+        this.restPos[ni * 3 + 1] = pos.getY(oi);
+        this.restPos[ni * 3 + 2] = pos.getZ(oi);
+      }
 
       this.skinJoints[ni * 4] = jnt.getX(oi);
       this.skinJoints[ni * 4 + 1] = jnt.getY(oi);
@@ -222,6 +434,10 @@ export class AnatomicalCollider {
 
   public updatePoseGeometry(): void {
     if (!this.skeleton) return;
+    if (this.skinnedMesh) {
+      this.postSkinMatrix.multiplyMatrices(this.skinnedMesh.matrixWorld, this.bindMatrixInverse);
+      this.hasPostSkinTransform = !this.isNearlyIdentity(this.postSkinMatrix);
+    }
     this.skeleton.update();
     this.updateCapsules();
     this.updateSkinnedTrianglesAndHash();
@@ -230,20 +446,14 @@ export class AnatomicalCollider {
   private updateCapsules(): void {
     const cols: CapsuleCollider[] = [];
     const heightScale = Math.max(0.80, Math.min(1.25, this.maxAvatarY / 1.68));
-    let shoulderSpan = 0.36;
-    if (this.bUpperL && this.bUpperR) {
-      this.bUpperL.getWorldPosition(this.tmpA);
-      this.bUpperR.getWorldPosition(this.tmpB);
-      shoulderSpan = Math.max(0.24, this.tmpA.distanceTo(this.tmpB));
-    }
-    const widthScale = Math.max(0.76, Math.min(1.30, shoulderSpan / 0.36));
+    const widthScale = this.restWidthScale;
 
     const pushCap = (name: string, b1: THREE.Bone | null, b2: THREE.Bone | null, radius: number, zOff = 0) => {
       if (!b1 || !b2) return;
       const a = new THREE.Vector3();
       const b = new THREE.Vector3();
-      b1.getWorldPosition(a);
-      b2.getWorldPosition(b);
+      this.getJointWorldPos(b1, a);
+      this.getJointWorldPos(b2, b);
       if (zOff !== 0) {
         a.z += zOff;
         b.z += zOff;
@@ -253,8 +463,8 @@ export class AnatomicalCollider {
 
     // Inner anti-tunneling capsule cores (scaled to avatar stature & torso breadth; exact surface handled by skinned mesh)
     if (this.bPelvisL && this.bPelvisR) {
-      this.bPelvisL.getWorldPosition(this.tmpA);
-      this.bPelvisR.getWorldPosition(this.tmpB);
+      this.getJointWorldPos(this.bPelvisL, this.tmpA);
+      this.getJointWorldPos(this.bPelvisR, this.tmpB);
       this.tmpA.y += 0.02 * heightScale;
       this.tmpB.y += 0.02 * heightScale;
       this.tmpA.z += 0.015 * heightScale;
@@ -262,9 +472,9 @@ export class AnatomicalCollider {
       cols.push({ name: 'pelvis_hip', a: this.tmpA.clone(), b: this.tmpB.clone(), radius: 0.105 * widthScale });
     }
     if (this.bPelvisL) {
-      this.bPelvisL.getWorldPosition(this.tmpA);
+      this.getJointWorldPos(this.bPelvisL, this.tmpA);
       if (this.bThighL) {
-        this.bThighL.getWorldPosition(this.tmpB);
+        this.getJointWorldPos(this.bThighL, this.tmpB);
       } else {
         this.tmpB.copy(this.tmpA);
         this.tmpB.y -= 0.14 * heightScale;
@@ -274,9 +484,9 @@ export class AnatomicalCollider {
       cols.push({ name: 'hip_thigh_L', a: this.tmpA.clone(), b: this.tmpB.clone(), radius: 0.098 * widthScale });
     }
     if (this.bPelvisR) {
-      this.bPelvisR.getWorldPosition(this.tmpA);
+      this.getJointWorldPos(this.bPelvisR, this.tmpA);
       if (this.bThighR) {
-        this.bThighR.getWorldPosition(this.tmpB);
+        this.getJointWorldPos(this.bThighR, this.tmpB);
       } else {
         this.tmpB.copy(this.tmpA);
         this.tmpB.y -= 0.14 * heightScale;
@@ -291,8 +501,8 @@ export class AnatomicalCollider {
 
     // Pectoral / upper-chest inner cores
     if (this.bSpine02 && this.bClavL && this.bShoulderL) {
-      this.bSpine02.getWorldPosition(this.tmpA);
-      this.bShoulderL.getWorldPosition(this.tmpB);
+      this.getJointWorldPos(this.bSpine02, this.tmpA);
+      this.getJointWorldPos(this.bShoulderL, this.tmpB);
       this.tmpA.x += 0.045 * widthScale;
       this.tmpA.z += 0.026 * heightScale;
       this.tmpB.x -= 0.022 * widthScale;
@@ -301,8 +511,8 @@ export class AnatomicalCollider {
       cols.push({ name: 'chest_L', a: this.tmpA.clone(), b: this.tmpB.clone(), radius: 0.068 * widthScale });
     }
     if (this.bSpine02 && this.bClavR && this.bShoulderR) {
-      this.bSpine02.getWorldPosition(this.tmpA);
-      this.bShoulderR.getWorldPosition(this.tmpB);
+      this.getJointWorldPos(this.bSpine02, this.tmpA);
+      this.getJointWorldPos(this.bShoulderR, this.tmpB);
       this.tmpA.x -= 0.045 * widthScale;
       this.tmpA.z += 0.026 * heightScale;
       this.tmpB.x += 0.022 * widthScale;
@@ -314,26 +524,60 @@ export class AnatomicalCollider {
     // Deltoid / shoulder, elbow & arm inner cores
     pushCap('deltoid_L', this.bShoulderL, this.bUpperL, 0.052 * widthScale);
     pushCap('deltoid_R', this.bShoulderR, this.bUpperR, 0.052 * widthScale);
-    pushCap('upperarm_L', this.bUpperL, this.bLowerL, 0.044 * widthScale);
-    pushCap('upperarm_R', this.bUpperR, this.bLowerR, 0.044 * widthScale);
+
+    // For offset-pivot rigs, drive the distal upper-arm elbow anchor by upperarm01 so humerus capsules
+    // stay aligned with the real upper-arm skin even when lowerarm01 has a displaced pivot origin.
+    const pushUpperArmCap = (
+      name: string,
+      bUp: THREE.Bone | null,
+      bUpIdx: number,
+      restElbow: THREE.Vector3,
+      bLo: THREE.Bone | null
+    ) => {
+      if (!bUp || !bLo) return;
+      const a = new THREE.Vector3();
+      const b = new THREE.Vector3();
+      this.getJointWorldPos(bUp, a);
+      if (this.isOffsetArmRig && bUpIdx >= 0) {
+        this.tmpJointMat.multiplyMatrices(bUp.matrixWorld, this.restBoneWorldInv[bUpIdx]);
+        b.copy(restElbow).applyMatrix4(this.tmpJointMat);
+      } else {
+        this.getJointWorldPos(bLo, b);
+      }
+      cols.push({ name, a, b, radius: (this.isOffsetArmRig ? 0.048 : 0.044) * widthScale });
+    };
+    pushUpperArmCap('upperarm_L', this.bUpperL, this.bUpperLIdx, this.restElbowAnchorL, this.bLowerL);
+    pushUpperArmCap('upperarm_R', this.bUpperR, this.bUpperRIdx, this.restElbowAnchorR, this.bLowerR);
     pushCap('forearm_L', this.bLowerL, this.bWristL, 0.038 * widthScale);
     pushCap('forearm_R', this.bLowerR, this.bWristR, 0.038 * widthScale);
 
-    const pushJointCap = (name: string, bUpper: THREE.Bone | null, bLower: THREE.Bone | null, bWrist: THREE.Bone | null) => {
+    const pushJointCap = (
+      name: string,
+      bUpper: THREE.Bone | null,
+      bUpIdx: number,
+      restElbow: THREE.Vector3,
+      bLower: THREE.Bone | null,
+      bWrist: THREE.Bone | null
+    ) => {
       if (!bLower) return;
       const pLo = new THREE.Vector3();
-      bLower.getWorldPosition(pLo);
+      if (this.isOffsetArmRig && bUpper && bUpIdx >= 0) {
+        this.tmpJointMat.multiplyMatrices(bUpper.matrixWorld, this.restBoneWorldInv[bUpIdx]);
+        pLo.copy(restElbow).applyMatrix4(this.tmpJointMat);
+      } else {
+        this.getJointWorldPos(bLower, pLo);
+      }
       const pA = pLo.clone();
       const pB = pLo.clone();
       if (bUpper) {
         const pUp = new THREE.Vector3();
-        bUpper.getWorldPosition(pUp);
+        this.getJointWorldPos(bUpper, pUp);
         const dUp = pUp.sub(pLo);
         if (dUp.lengthSq() > 1e-6) pA.addScaledVector(dUp.normalize(), 0.018 * heightScale);
       }
-      if (bWrist) {
+      if (bWrist && !this.isOffsetArmRig) {
         const pWr = new THREE.Vector3();
-        bWrist.getWorldPosition(pWr);
+        this.getJointWorldPos(bWrist, pWr);
         const dWr = pWr.sub(pLo);
         const len = dWr.length();
         if (len > 1e-4) {
@@ -347,8 +591,8 @@ export class AnatomicalCollider {
       }
       cols.push({ name, a: pA, b: pB, radius: 0.044 * widthScale });
     };
-    pushJointCap('elbow_L', this.bUpperL, this.bLowerL, this.bWristL);
-    pushJointCap('elbow_R', this.bUpperR, this.bLowerR, this.bWristR);
+    pushJointCap('elbow_L', this.bUpperL, this.bUpperLIdx, this.restElbowAnchorL, this.bLowerL, this.bWristL);
+    pushJointCap('elbow_R', this.bUpperR, this.bUpperRIdx, this.restElbowAnchorR, this.bLowerR, this.bWristR);
 
     this.capsules = cols;
   }
@@ -358,7 +602,9 @@ export class AnatomicalCollider {
     const bm = this.skeleton.boneMatrices;
     if (!bm) return;
 
-    // CPU Linear Blend Skinning for upper-body vertices
+    const ps = this.hasPostSkinTransform ? this.postSkinMatrix.elements : null;
+
+    // CPU Linear Blend Skinning for upper-body vertices matching SkinnedMesh.applyBoneTransform + matrixWorld
     for (let i = 0; i < this.upperVertCount; i++) {
       const ix = i * 3;
       const rx = this.restPos[ix];
@@ -380,15 +626,21 @@ export class AnatomicalCollider {
         sy += ty * w;
         sz += tz * w;
       }
-      this.skinnedPos[ix] = sx;
-      this.skinnedPos[ix + 1] = sy;
-      this.skinnedPos[ix + 2] = sz;
+      if (ps) {
+        this.skinnedPos[ix] = ps[0] * sx + ps[4] * sy + ps[8] * sz + ps[12];
+        this.skinnedPos[ix + 1] = ps[1] * sx + ps[5] * sy + ps[9] * sz + ps[13];
+        this.skinnedPos[ix + 2] = ps[2] * sx + ps[6] * sy + ps[10] * sz + ps[14];
+      } else {
+        this.skinnedPos[ix] = sx;
+        this.skinnedPos[ix + 1] = sy;
+        this.skinnedPos[ix + 2] = sz;
+      }
     }
 
-    // Build flat spatial hash for upper-body triangles (32 mm AABB pad so deep overlaps don't skip candidate triangles)
+    // Build flat spatial hash for upper-body triangles (36 mm AABB pad covers near-surface folds fast)
     this.hashHead.fill(-1);
     this.entryCount = 0;
-    const pad = 0.032;
+    const pad = 0.036;
 
     for (let t = 0; t < this.upperTriCount; t++) {
       const i0 = this.triIndices[t * 3] * 3;
@@ -726,6 +978,10 @@ export class AnatomicalCollider {
       spine01World: this.bSpine01 ? this.bSpine01.matrixWorld : null,
       neck01World: this.bNeck01 ? this.bNeck01.matrixWorld : null,
     };
+  }
+
+  public isOffsetRig(): boolean {
+    return this.isOffsetArmRig;
   }
 
   public getCapsuleCount(): number {
