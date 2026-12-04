@@ -336,3 +336,389 @@ def test_shopper_published_revision_authoritative_resolution(tmp_path, monkeypat
     monkeypatch.setattr(mg_mod, "get_revision_doc", lambda *_args, **_kwargs: None)
     assert client.get(f"/api/v1/merchant/garments/{sku}/shopper-asset?size=M").status_code == 403
     assert client.get(f"/api/v1/merchant/garments/{sku}/shopper-asset/M?revision=1").status_code == 403
+
+
+def _make_inmemory_mongo_store():
+    store = {}
+
+    def _match(doc, flt):
+        for k, v in (flt or {}).items():
+            if doc.get(k) != v:
+                return False
+        return True
+
+    def ensure_idx(*_args, **_kwargs):
+        return None
+
+    def find_document(col, flt):
+        for d in store.setdefault(col, []):
+            if _match(d, flt):
+                return d
+        return None
+
+    def find_documents(col, flt=None, sort_field=None, ascending=True, limit=0):
+        rows = [d for d in store.setdefault(col, []) if _match(d, flt)]
+        if sort_field:
+            rows = sorted(rows, key=lambda d: (d.get(sort_field) is None, d.get(sort_field)), reverse=not ascending)
+        if limit:
+            rows = rows[:limit]
+        return rows
+
+    def upsert_document(col, flt, doc):
+        rows = store.setdefault(col, [])
+        for i, existing in enumerate(rows):
+            if _match(existing, flt):
+                merged = dict(doc)
+                rows[i] = merged
+                return True
+        rows.append(dict(doc))
+        return True
+
+    def update_document(col, flt, update):
+        rows = store.setdefault(col, [])
+        payload = update.get("$set", update) if isinstance(update, dict) else {}
+        for i, existing in enumerate(rows):
+            if _match(existing, flt):
+                rows[i] = {**existing, **payload}
+                return True
+        return False
+
+    class _FakeCommerceCollection:
+        def update_one(self, flt, update, upsert=False):
+            payload = update.get("$set", update) if isinstance(update, dict) else {}
+            if upsert:
+                return upsert_document("catalog_publications", flt, payload)
+            return update_document("catalog_publications", flt, {"$set": payload})
+
+    fake_commerce_col = _FakeCommerceCollection()
+
+    def get_commerce_collection(_name):
+        return fake_commerce_col
+
+    return store, ensure_idx, find_document, find_documents, upsert_document, update_document, get_commerce_collection
+
+
+def _build_single_shell_reconstructed_glb(tmp_dir: Path, size_label: str) -> bytes:
+    """Builds a real non-watertight single-node PBR GLB (renamed node 'ReconstructedGarmentShell') for offline QA."""
+    import numpy as np
+    import trimesh
+    from app.services.garment_platform.pattern_engine import ParametricPatternBuilder, STANDARD_BOXY_CREW_MEASUREMENTS
+
+    src_path = str(tmp_dir / f"raw_{size_label}.glb")
+    atlas_path = str(tmp_dir / f"atlas_{size_label}.png")
+    Image.new("RGBA", (1024, 1024), (84, 128, 102, 255)).save(atlas_path, format="PNG")
+
+    meas = STANDARD_BOXY_CREW_MEASUREMENTS[size_label]
+    ParametricPatternBuilder.build_3d_geometry(
+        meas,
+        size_label,
+        out_glb=src_path,
+        texture_atlas_path=atlas_path,
+        sku=f"RECON-{size_label}",
+    )
+
+    scene = trimesh.load(src_path, force="scene", process=False)
+    structural_parts = [m for k, m in scene.geometry.items() if k != "PANEL-POCKET-CHEST"]
+    combined = trimesh.util.concatenate(structural_parts)
+    # Keep distinct single-node mesh name to confirm QA does not assume 7 parametric node names.
+    uv = combined.visual.uv
+    tex_img = Image.open(atlas_path).convert("RGBA")
+    mat = trimesh.visual.material.PBRMaterial(
+        name=f"reconstructed_knit_{size_label}",
+        baseColorTexture=tex_img,
+        metallicFactor=0.05,
+        roughnessFactor=0.65,
+        doubleSided=True,
+    )
+    single_mesh = trimesh.Trimesh(
+        vertices=np.asarray(combined.vertices),
+        faces=np.asarray(combined.faces),
+        visual=trimesh.visual.TextureVisuals(uv=uv, material=mat),
+        process=False,
+    )
+    out_scene = trimesh.Scene({"ReconstructedGarmentShell": single_mesh})
+    return trimesh.exchange.gltf.export_glb(out_scene)
+
+
+def test_image_to_3d_provider_seam_fail_closed_and_mock_lifecycle(monkeypatch, tmp_path: Path):
+    import base64
+    import hashlib
+    import json
+    import httpx
+    import app.api.v1.merchant_garments as mg_mod
+    import app.services.garment_platform.lifecycle_store as ls_mod
+    import app.services.garment_platform.pattern_engine as pe_mod
+
+    store, ensure_idx, find_doc, find_docs, upsert_doc, update_doc, get_comm_col = _make_inmemory_mongo_store()
+    for target_mod in (mg_mod, ls_mod):
+        monkeypatch.setattr(target_mod, "ensure_garment_indexes", ensure_idx)
+        monkeypatch.setattr(target_mod.mongo, "find_document", find_doc)
+        monkeypatch.setattr(target_mod.mongo, "find_documents", find_docs)
+        monkeypatch.setattr(target_mod.mongo, "upsert_document", upsert_doc)
+        monkeypatch.setattr(target_mod.mongo, "update_document", update_doc)
+        monkeypatch.setattr(target_mod.mongo, "get_commerce_collection", get_comm_col)
+
+    priv_root = tmp_path / "merchant_private"
+    pub_root = tmp_path / "published_catalog"
+    priv_root.mkdir()
+    pub_root.mkdir()
+    monkeypatch.setattr(ls_mod, "PRIVATE_STORAGE_ROOT", priv_root)
+    monkeypatch.setattr(ls_mod, "PUBLISHED_CATALOG_ROOT", pub_root)
+    monkeypatch.setattr(mg_mod, "PUBLISHED_CATALOG_ROOT", pub_root)
+
+    gid = "garment-i23d-001"
+    sku = "TSH-WW-RECON-001"
+    uploads_dir = tmp_path / "uploads"
+    uploads_dir.mkdir()
+    images_meta = []
+    for idx, (vp, role, color) in enumerate(
+        [
+            ("front", "storefront_gallery", (72, 118, 92)),
+            ("back", "both", (70, 114, 88)),
+            ("left_side", "storefront_gallery", (68, 110, 86)),
+            ("right_side", "storefront_gallery", (66, 108, 84)),
+            ("construction", "technical_reference", (250, 0, 250)),
+        ]
+    ):
+        fpath = uploads_dir / f"{vp}.png"
+        im_buf = io.BytesIO()
+        Image.new("RGB", (128, 128), color).save(im_buf, format="PNG")
+        raw = im_buf.getvalue()
+        fpath.write_bytes(raw)
+        images_meta.append(
+            {
+                "id": f"img-{idx}",
+                "viewpoint": vp,
+                "role": role,
+                "roles": [role],
+                "local_path": str(fpath),
+                "url": f"/api/v1/merchant/garments/{gid}/images/img-{idx}/content",
+                "sha256": hashlib.sha256(raw).hexdigest(),
+                "size_bytes": len(raw),
+            }
+        )
+
+    upsert_doc(
+        mg_mod.COLL_GARMENTS,
+        {"id": gid},
+        {
+            "id": gid,
+            "brand_id": BRAND_A,
+            "sku": sku,
+            "name": "Olive Multi-View Reconstructed Tee",
+            "category": "T-Shirt",
+            "color_variant": "Olive",
+            "available_sizes": ["S", "M", "L"],
+            "try_on_mode": "IMAGE_AND_THREE_D",
+            "status": "draft",
+            "revision": 0,
+            "images": {im["viewpoint"]: im["url"] for im in images_meta},
+            "images_meta": images_meta,
+            "pattern": {"pattern_mode": "parametric", "construction_type": "boxy_drop_shoulder"},
+            "measurements": dict(pe_mod.STANDARD_BOXY_CREW_MEASUREMENTS),
+            "fabric_properties": dict(mg_mod.FABRIC_PRESETS[0]),
+            "is_deleted": False,
+        },
+    )
+
+    hdr_a = {"X-Brand-Id": BRAND_A}
+
+    # 1. Unconfigured endpoint/token fails closed cleanly with 501 and exposes no secret/endpoint.
+    monkeypatch.setenv("WEARWISE_IMAGE_TO_3D_ENDPOINT", "https://secret-internal.example/reconstruct")
+    monkeypatch.delenv("WEARWISE_IMAGE_TO_3D_API_KEY", raising=False)
+    cap_res = client.get("/api/v1/merchant/garments/capabilities/image-to-3d", headers=hdr_a)
+    assert cap_res.status_code == 200
+    assert cap_res.json()["configured"] is False
+    assert "secret-internal.example" not in cap_res.text
+
+    res_501 = client.post(
+        f"/api/v1/merchant/garments/{gid}/pattern/ai-reconstruct",
+        headers=hdr_a,
+        json={"adapter": "SwiftTailorAdapter"},
+    )
+    assert res_501.status_code == 501
+    assert res_501.json()["error"]["code"] == "IMAGE_TO_3D_UNAVAILABLE"
+    assert "secret-internal.example" not in res_501.text
+
+    # 2. Configure endpoint + bearer secret with offline httpx.MockTransport and real valid GLBs.
+    secret_endpoint = "https://provider.internal.example/v1/garment-3d"
+    secret_token = "sk-wearwise-test-secret-token-xyz"
+    monkeypatch.setenv("WEARWISE_IMAGE_TO_3D_ENDPOINT", secret_endpoint)
+    monkeypatch.setenv("WEARWISE_IMAGE_TO_3D_API_KEY", secret_token)
+
+    cap_ready = client.get("/api/v1/merchant/garments/capabilities/image-to-3d", headers=hdr_a)
+    assert cap_ready.status_code == 200
+    assert cap_ready.json()["configured"] is True
+    assert secret_endpoint not in cap_ready.text
+    assert secret_token not in cap_ready.text
+
+    glb_by_size = {sz: _build_single_shell_reconstructed_glb(tmp_path, sz) for sz in ("S", "M", "L")}
+    seen_requests = []
+    mode_state = {"mode": "ok"}
+
+    def mock_handler(request: httpx.Request) -> httpx.Response:
+        assert request.headers.get("Authorization") == f"Bearer {secret_token}"
+        body = json.loads(request.content.decode("utf-8"))
+        seen_requests.append(body)
+
+        if mode_state["mode"] == "timeout":
+            raise httpx.ReadTimeout("simulated timeout", request=request)
+        if mode_state["mode"] == "http_500":
+            return httpx.Response(500, json={"error": "upstream crash"})
+        if mode_state["mode"] == "false_flag":
+            payload = {
+                "schema_version": pe_mod.IMAGE_TO_3D_SCHEMA_VERSION,
+                "provider_name": "FakeStub",
+                "model_version": "0.1",
+                "reconstructed_from_photos": False,
+                "views_used_for_geometry": ["front", "back"],
+                "views_used_for_texture": ["front", "back"],
+                "size_variants": {},
+            }
+            return httpx.Response(200, json=payload)
+
+        variants = {}
+        for sz in body["available_sizes"]:
+            raw_glb = glb_by_size[sz] if mode_state["mode"] != "bad_glb" else (b"NOT_A_GLB_FILE_" * 120)
+            sha = "0" * 64 if mode_state["mode"] == "bad_checksum" else hashlib.sha256(raw_glb).hexdigest()
+            variants[sz] = {
+                "glb_base64": base64.b64encode(raw_glb).decode("ascii"),
+                "sha256": sha,
+                "byte_length": len(raw_glb),
+                "format": "glb",
+            }
+        return httpx.Response(
+            200,
+            json={
+                "schema_version": pe_mod.IMAGE_TO_3D_SCHEMA_VERSION,
+                "provider_name": "MockMultiView3D",
+                "model_version": "v1.4.2",
+                "reconstructed_from_photos": True,
+                "views_used_for_geometry": ["front", "back", "left_side", "right_side"],
+                "views_used_for_texture": ["front", "back"],
+                "size_variants": variants,
+            },
+        )
+
+    mock_transport = httpx.MockTransport(mock_handler)
+    real_httpx_client = httpx.Client
+
+    class PatchedClient(real_httpx_client):
+        def __init__(self, *args, **kwargs):
+            kwargs.setdefault("transport", mock_transport)
+            super().__init__(*args, **kwargs)
+
+    monkeypatch.setattr(pe_mod.httpx, "Client", PatchedClient)
+
+    # 3. Trigger /pattern/ai-reconstruct and verify only storefront views (zero technical_reference) were sent.
+    rec_res = client.post(
+        f"/api/v1/merchant/garments/{gid}/pattern/ai-reconstruct",
+        headers=hdr_a,
+        json={"adapter": "SwiftTailorAdapter"},
+    )
+    assert rec_res.status_code == 200, rec_res.text
+    assert len(seen_requests) == 1
+    sent_views = [v["viewpoint"] for v in seen_requests[0]["views"]]
+    assert sent_views == ["front", "back", "left_side", "right_side"]
+    assert all(v["role"] in ("storefront_gallery", "both") for v in seen_requests[0]["views"])
+    assert seen_requests[0]["measurements_by_size"]["M"]["half_chest_width_cm"] == 54.0
+
+    # 4. Generate -> Approve -> Publish -> Shopper resolution (never Coral Pink or parametric fallback).
+    gen_res = client.post(f"/api/v1/merchant/garments/{gid}/generate", headers=hdr_a)
+    assert gen_res.status_code == 200, gen_res.text
+    gdata = gen_res.json()
+    assert gdata["revision"] == 1
+    assert gdata["confidence_level"] == "AI_RECONSTRUCTED"
+    assert gdata["qa_report"]["overall_status"] == "PASSED"
+    assert gdata["texture_provenance"]["geometry_source"] == "image_to_3d_provider"
+    assert gdata["texture_provenance"]["geometry_reconstructed_from_photos"] is True
+    assert gdata["texture_provenance"]["reconstruction_provider"] == "MockMultiView3D"
+    assert len(gdata["texture_provenance"]["excluded_technical_only_images"]) == 1
+    assert secret_endpoint not in json.dumps(gdata)
+    assert secret_token not in json.dumps(gdata)
+
+    app_res = client.post(
+        f"/api/v1/merchant/garments/{gid}/approve",
+        headers=hdr_a,
+        json={"principal_id": "reviewer_a", "approval_notes": "Verified reconstructed rev1", "revision": 1},
+    )
+    assert app_res.status_code == 200, app_res.text
+    pub_res = client.post(
+        f"/api/v1/merchant/garments/{gid}/publish",
+        headers=hdr_a,
+        json={"publisher_id": "publisher_a", "revision": 1},
+    )
+    assert pub_res.status_code == 200, pub_res.text
+
+    shopper_meta = client.get(f"/api/v1/merchant/garments/{sku}/shopper-asset?size=L")
+    assert shopper_meta.status_code == 200, shopper_meta.text
+    sdata = shopper_meta.json()
+    assert sdata["revision"] == 1
+    assert sdata["sha256"] == hashlib.sha256(glb_by_size["L"]).hexdigest()
+    assert sdata["texture_provenance"]["geometry_reconstructed_from_photos"] is True
+    assert sdata["texture_provenance"]["geometry_source"] == "image_to_3d_provider"
+    assert sdata["texture_provenance"]["views_used_for_geometry"] == ["front", "back", "left_side", "right_side"]
+    assert sdata["texture_provenance"]["excluded_technical_count"] == 1
+    assert "prototype-preview" not in sdata["asset_url"]
+
+    shopper_bin = client.get(sdata["asset_url"])
+    assert shopper_bin.status_code == 200
+    assert shopper_bin.content == glb_by_size["L"]
+
+    # 5. Provider error / invalid GLB / checksum / timeout / false flag must fail visibly without fallback or secret leaks.
+    for failure_mode, expected_status, expected_code in [
+        ("bad_checksum", 422, "IMAGE_TO_3D_CHECKSUM_MISMATCH"),
+        ("bad_glb", 422, "IMAGE_TO_3D_INVALID_GLB"),
+        ("http_500", 502, "IMAGE_TO_3D_UPSTREAM_HTTP_ERROR"),
+        ("timeout", 504, "IMAGE_TO_3D_TIMEOUT"),
+        ("false_flag", 422, "IMAGE_TO_3D_SCHEMA_ERROR"),
+    ]:
+        mode_state["mode"] = failure_mode
+        fail_res = client.post(
+            f"/api/v1/merchant/garments/{gid}/generate?force=true",
+            headers=hdr_a,
+        )
+        assert fail_res.status_code == expected_status, f"{failure_mode}: {fail_res.text}"
+        assert fail_res.json()["error"]["code"] == expected_code
+        assert secret_endpoint not in fail_res.text
+        assert secret_token not in fail_res.text
+
+    failed_jobs = [j for j in store[ls_mod.COLL_JOBS] if j["status"] == "FAILED"]
+    assert len(failed_jobs) == 5
+
+    # Unconfiguring credentials later must also fail closed on /generate without falling back to parametric tee.
+    monkeypatch.delenv("WEARWISE_IMAGE_TO_3D_ENDPOINT", raising=False)
+    monkeypatch.delenv("WEARWISE_IMAGE_TO_3D_API_KEY", raising=False)
+    unconf_gen = client.post(f"/api/v1/merchant/garments/{gid}/generate?force=true", headers=hdr_a)
+    assert unconf_gen.status_code == 501
+    assert unconf_gen.json()["error"]["code"] == "IMAGE_TO_3D_UNAVAILABLE"
+
+    # Configured provider must reject technical_reference-only uploads with 400 without calling provider.
+    monkeypatch.setenv("WEARWISE_IMAGE_TO_3D_ENDPOINT", secret_endpoint)
+    monkeypatch.setenv("WEARWISE_IMAGE_TO_3D_API_KEY", secret_token)
+    tech_only_gid = "garment-i23d-techonly"
+    upsert_doc(
+        mg_mod.COLL_GARMENTS,
+        {"id": tech_only_gid},
+        {
+            "id": tech_only_gid,
+            "brand_id": BRAND_A,
+            "sku": "TSH-WW-TECHONLY",
+            "name": "Tech Only",
+            "available_sizes": ["S", "M", "L"],
+            "images_meta": [im for im in images_meta if im["role"] == "technical_reference"],
+            "pattern": {"pattern_mode": "parametric"},
+            "measurements": dict(pe_mod.STANDARD_BOXY_CREW_MEASUREMENTS),
+            "fabric_properties": dict(mg_mod.FABRIC_PRESETS[0]),
+            "is_deleted": False,
+        },
+    )
+    calls_before = len(seen_requests)
+    tech_res = client.post(
+        f"/api/v1/merchant/garments/{tech_only_gid}/pattern/ai-reconstruct",
+        headers=hdr_a,
+        json={"adapter": "SwiftTailorAdapter"},
+    )
+    assert tech_res.status_code == 400
+    assert tech_res.json()["error"]["code"] == "IMAGE_TO_3D_INPUT_ERROR"
+    assert len(seen_requests) == calls_before

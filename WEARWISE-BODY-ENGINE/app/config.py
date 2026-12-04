@@ -46,6 +46,18 @@ JWT_EXPIRY_MINUTES = int(os.getenv("JWT_EXPIRY_MINUTES", "60"))
 DEFAULT_DB_PATH = DATA_DIR / "wearwise.db"
 DATABASE_URL = os.getenv("DATABASE_URL", f"sqlite:///{DEFAULT_DB_PATH}")
 
+# External/Self-Hosted Multi-View Image-to-3D Reconstruction Provider (fail-closed when unset)
+# Never log or expose these values in responses, error messages, or persisted provenance.
+WEARWISE_IMAGE_TO_3D_ENDPOINT = os.getenv("WEARWISE_IMAGE_TO_3D_ENDPOINT", "").strip()
+WEARWISE_IMAGE_TO_3D_API_KEY = os.getenv("WEARWISE_IMAGE_TO_3D_API_KEY", "").strip()
+try:
+    WEARWISE_IMAGE_TO_3D_TIMEOUT_SEC = min(
+        max(float(os.getenv("WEARWISE_IMAGE_TO_3D_TIMEOUT_SEC", "60") or "60"), 5.0),
+        300.0,
+    )
+except ValueError:
+    WEARWISE_IMAGE_TO_3D_TIMEOUT_SEC = 60.0
+
 # CORS Origins
 _default_dev_origins = [
     "http://localhost:3000",

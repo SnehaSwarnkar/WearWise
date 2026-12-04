@@ -5,14 +5,25 @@ Handles 2D CAD pattern ingestion, guided parametric pattern generation,
 and provisional AI-assisted pattern reconstruction interfaces.
 """
 
+import base64
+import hashlib
+import io
 import os
 import json
 import logging
+import re
+import struct
+import uuid
 from typing import Dict, Any, List, Optional, Tuple
 from datetime import datetime, timezone
 
+import httpx
 import numpy as np
+import pygltflib
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 import trimesh
+
+import app.config  # Ensure .env settings are loaded into os.environ
 
 try:
     import ezdxf
@@ -437,13 +448,360 @@ class ParametricPatternBuilder:
         }
 
 
+IMAGE_TO_3D_SCHEMA_VERSION = "wearwise.image_to_3d.v1"
+STOREFRONT_RECONSTRUCTION_VIEWS = ("front", "back", "left_side", "right_side")
+_MIN_RECONSTRUCTED_GLB_BYTES = 1024
+_MAX_RECONSTRUCTED_GLB_BYTES = 52_428_800  # 50 MiB
+_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+class ImageTo3DUnconfiguredError(RuntimeError):
+    """Raised when the Image-to-3D endpoint or secret bearer token is not configured."""
+
+
+class ImageTo3DInputError(ValueError):
+    """Raised when uploaded storefront viewpoints or measurements are invalid for reconstruction."""
+
+
+class ImageTo3DProviderError(RuntimeError):
+    """Raised when the configured Image-to-3D provider errors, times out, or fails strict validation."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        code: str = "IMAGE_TO_3D_PROVIDER_ERROR",
+        status_code: int = 502,
+    ) -> None:
+        super().__init__(message)
+        self.code = code
+        self.status_code = status_code
+
+
+class ImageTo3DViewInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    viewpoint: str
+    role: str
+    mime_type: str
+    sha256: str
+    image_base64: str
+
+    @field_validator("viewpoint")
+    @classmethod
+    def _validate_viewpoint(cls, val: str) -> str:
+        norm = val.strip().lower()
+        if norm not in STOREFRONT_RECONSTRUCTION_VIEWS:
+            raise ValueError(f"Unsupported reconstruction viewpoint '{val}'.")
+        return norm
+
+    @field_validator("role")
+    @classmethod
+    def _validate_role(cls, val: str) -> str:
+        norm = val.strip().lower()
+        if norm not in ("storefront_gallery", "both"):
+            raise ValueError("Only storefront_gallery or both roles may be transmitted.")
+        return norm
+
+    @field_validator("sha256")
+    @classmethod
+    def _validate_sha(cls, val: str) -> str:
+        norm = val.strip().lower()
+        if not _HEX64_RE.match(norm):
+            raise ValueError("View sha256 must be a lowercase 64-char hex digest.")
+        return norm
+
+
+class ImageTo3DRequestContract(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    schema_version: str = IMAGE_TO_3D_SCHEMA_VERSION
+    request_id: str
+    adapter: str
+    garment_id: str
+    sku: str
+    category: str = "T-Shirt"
+    available_sizes: List[str]
+    views: List[ImageTo3DViewInput]
+    measurements_by_size: Dict[str, Dict[str, Any]] = Field(default_factory=dict)
+    fabric_properties: Dict[str, Any] = Field(default_factory=dict)
+    options: Dict[str, Any] = Field(default_factory=dict)
+
+
+class ImageTo3DSizeArtifact(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    glb_base64: str = Field(..., min_length=8)
+    sha256: str
+    byte_length: int = Field(..., ge=_MIN_RECONSTRUCTED_GLB_BYTES, le=_MAX_RECONSTRUCTED_GLB_BYTES)
+    format: str = "glb"
+    bbox_cm: Optional[Dict[str, float]] = None
+
+    @field_validator("sha256")
+    @classmethod
+    def _validate_sha(cls, val: str) -> str:
+        norm = val.strip().lower()
+        if not _HEX64_RE.match(norm):
+            raise ValueError("Artifact sha256 must be a 64-char hex digest.")
+        return norm
+
+    @field_validator("format")
+    @classmethod
+    def _validate_format(cls, val: str) -> str:
+        if val.strip().lower() != "glb":
+            raise ValueError("Only binary 'glb' artifacts are supported by WearWise.")
+        return "glb"
+
+
+class ImageTo3DPatternMetadata(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    panels: List[Dict[str, Any]] = Field(default_factory=list)
+    seam_map: List[Dict[str, Any]] = Field(default_factory=list)
+    panel_count: Optional[int] = None
+    notes: Optional[str] = None
+
+
+class ImageTo3DResponseContract(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    schema_version: str = IMAGE_TO_3D_SCHEMA_VERSION
+    provider_name: str = Field(..., min_length=1, max_length=120)
+    model_version: str = Field(..., min_length=1, max_length=120)
+    reconstructed_from_photos: bool
+    views_used_for_geometry: List[str] = Field(..., min_length=1)
+    views_used_for_texture: List[str] = Field(default_factory=list)
+    size_variants: Dict[str, ImageTo3DSizeArtifact]
+    pattern_metadata: Optional[ImageTo3DPatternMetadata] = None
+    warnings: List[str] = Field(default_factory=list)
+
+    @field_validator("schema_version")
+    @classmethod
+    def _validate_schema_version(cls, val: str) -> str:
+        if val.strip() != IMAGE_TO_3D_SCHEMA_VERSION:
+            raise ValueError(f"Unsupported response schema_version '{val}'.")
+        return IMAGE_TO_3D_SCHEMA_VERSION
+
+    @field_validator("reconstructed_from_photos")
+    @classmethod
+    def _require_true_reconstruction(cls, val: bool) -> bool:
+        if val is not True:
+            raise ValueError("Provider must explicitly confirm reconstructed_from_photos=true.")
+        return True
+
+
+def _scrub_secret_text(text: str, secrets: List[str]) -> str:
+    cleaned = str(text or "")
+    for secret in secrets:
+        if secret:
+            cleaned = cleaned.replace(secret, "[REDACTED]")
+    cleaned = re.sub(r"https?://[^\s'\"]+", "[REDACTED_ENDPOINT]", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"Bearer\s+[A-Za-z0-9._\-+/=]+", "Bearer [REDACTED]", cleaned, flags=re.IGNORECASE)
+    return cleaned
+
+
+def _is_storefront_safe_record(im: Dict[str, Any]) -> bool:
+    role = str(im.get("role") or "").strip().lower()
+    roles = [str(r).strip().lower() for r in (im.get("roles") or []) if r]
+    if not roles and role:
+        roles = [role]
+    return ("storefront_gallery" in roles) or ("both" in roles)
+
+
+def _infer_image_mime(path: str, declared: Optional[str] = None) -> str:
+    ext = os.path.splitext(path)[1].lower()
+    if ext == ".png":
+        return "image/png"
+    if ext == ".webp":
+        return "image/webp"
+    if ext in (".jpg", ".jpeg"):
+        return "image/jpeg"
+    if declared and declared.startswith("image/"):
+        return declared
+    return "image/jpeg"
+
+
 class AIReconstructionAdapter:
     """
-    Method C: Image-to-3D CAD pattern reconstruction interface.
-    Fails closed when no genuine multi-view vision-to-CAD reconstruction model
-    is configured, instead of returning hardcoded standard measurements under an
-    AI_RECONSTRUCTED label.
+    Method C: Provider-neutral external/self-hosted image-to-3D garment reconstruction seam.
+    Fails closed with HTTP 501 (ImageTo3DUnconfiguredError) unless both
+    WEARWISE_IMAGE_TO_3D_ENDPOINT and WEARWISE_IMAGE_TO_3D_API_KEY are configured.
+    Never logs endpoint URLs or bearer tokens and never fabricates fallback 3D geometry.
     """
+
+    @staticmethod
+    def _read_config() -> Tuple[str, str, float]:
+        endpoint = os.getenv("WEARWISE_IMAGE_TO_3D_ENDPOINT", "").strip()
+        api_key = os.getenv("WEARWISE_IMAGE_TO_3D_API_KEY", "").strip()
+        raw_timeout = os.getenv("WEARWISE_IMAGE_TO_3D_TIMEOUT_SEC", "60").strip() or "60"
+        try:
+            timeout_sec = min(max(float(raw_timeout), 5.0), 300.0)
+        except ValueError:
+            timeout_sec = 60.0
+        return endpoint, api_key, timeout_sec
+
+    @classmethod
+    def get_provider_status(cls) -> Dict[str, Any]:
+        """Returns secret-free readiness state for UI disclosure and capability endpoints."""
+        endpoint, api_key, timeout_sec = cls._read_config()
+        configured = bool(endpoint and api_key)
+        return {
+            "configured": configured,
+            "provider_mode": "external_http" if configured else "unconfigured",
+            "schema_version": IMAGE_TO_3D_SCHEMA_VERSION,
+            "supported_views": list(STOREFRONT_RECONSTRUCTION_VIEWS),
+            "requires_storefront_roles": ["storefront_gallery", "both"],
+            "timeout_seconds": timeout_sec,
+        }
+
+    @classmethod
+    def collect_storefront_views(
+        cls,
+        image_records: Optional[List[Dict[str, Any]]],
+    ) -> Tuple[List[ImageTo3DViewInput], List[Dict[str, Any]]]:
+        """Filters merchant uploads to storefront-safe viewpoints and excludes technical_reference-only images."""
+        records = image_records or []
+        by_view: Dict[str, Dict[str, Any]] = {}
+        excluded_technical: List[Dict[str, Any]] = []
+
+        for im in records:
+            vp = str(im.get("viewpoint") or "").strip().lower()
+            is_safe = _is_storefront_safe_record(im)
+            if not is_safe:
+                excluded_technical.append(
+                    {
+                        "viewpoint": vp or "unknown",
+                        "role": im.get("role") or "technical_reference",
+                        "reason": "excluded_technical_reference_only",
+                    }
+                )
+                continue
+            if vp in STOREFRONT_RECONSTRUCTION_VIEWS:
+                by_view[vp] = im
+
+        collected: List[ImageTo3DViewInput] = []
+        for vp in STOREFRONT_RECONSTRUCTION_VIEWS:
+            im = by_view.get(vp)
+            if not im:
+                continue
+            local_path = str(im.get("local_path") or "").strip()
+            if not local_path or not os.path.isfile(local_path):
+                raise ImageTo3DInputError(
+                    f"Storefront image file for '{vp}' is missing on private storage; re-upload before reconstruction."
+                )
+            with open(local_path, "rb") as f:
+                raw_bytes = f.read()
+            if len(raw_bytes) < 64 or len(raw_bytes) > 25 * 1024 * 1024:
+                raise ImageTo3DInputError(
+                    f"Storefront image '{vp}' byte size ({len(raw_bytes)}) is outside [64 B, 25 MiB] bounds."
+                )
+            sha256 = hashlib.sha256(raw_bytes).hexdigest().lower()
+            declared_sha = str(im.get("sha256") or "").strip().lower()
+            if declared_sha and _HEX64_RE.match(declared_sha) and declared_sha != sha256:
+                raise ImageTo3DInputError(
+                    f"Checksum mismatch on stored storefront '{vp}' upload; re-upload before reconstruction."
+                )
+            roles = [str(r).strip().lower() for r in (im.get("roles") or []) if r]
+            eff_role = "both" if "both" in roles or str(im.get("role") or "").lower() == "both" else "storefront_gallery"
+            collected.append(
+                ImageTo3DViewInput(
+                    viewpoint=vp,
+                    role=eff_role,
+                    mime_type=_infer_image_mime(local_path),
+                    sha256=sha256,
+                    image_base64=base64.b64encode(raw_bytes).decode("ascii"),
+                )
+            )
+
+        present_vps = {v.viewpoint for v in collected}
+        if "front" not in present_vps or len(present_vps) < 2:
+            raise ImageTo3DInputError(
+                "Multi-view reconstruction requires storefront-eligible 'front' plus at least one additional angle "
+                "('back', 'left_side', or 'right_side') with role 'storefront_gallery' or 'both'. "
+                "Private 'technical_reference'-only uploads are excluded."
+            )
+        return collected, excluded_technical
+
+    @classmethod
+    def validate_glb_bytes(
+        cls,
+        glb_bytes: bytes,
+        *,
+        expected_sha256: str,
+        expected_byte_length: int,
+        size_label: str,
+    ) -> Dict[str, Any]:
+        """Strictly verifies glTF 2.0 binary header, SHA-256 digest, size bounds, and parseable mesh geometry."""
+        byte_len = len(glb_bytes)
+        if byte_len < _MIN_RECONSTRUCTED_GLB_BYTES or byte_len > _MAX_RECONSTRUCTED_GLB_BYTES:
+            raise ImageTo3DProviderError(
+                f"Size {size_label} GLB byte length ({byte_len}) out of allowed bounds.",
+                code="IMAGE_TO_3D_INVALID_ARTIFACT",
+                status_code=422,
+            )
+        if byte_len != expected_byte_length:
+            raise ImageTo3DProviderError(
+                f"Size {size_label} GLB byte_length mismatch (declared={expected_byte_length}, actual={byte_len}).",
+                code="IMAGE_TO_3D_CHECKSUM_MISMATCH",
+                status_code=422,
+            )
+        actual_sha = hashlib.sha256(glb_bytes).hexdigest().lower()
+        if actual_sha != expected_sha256.lower():
+            raise ImageTo3DProviderError(
+                f"Size {size_label} GLB SHA-256 verification failed.",
+                code="IMAGE_TO_3D_CHECKSUM_MISMATCH",
+                status_code=422,
+            )
+        if byte_len < 12 or glb_bytes[:4] != b"glTF":
+            raise ImageTo3DProviderError(
+                f"Size {size_label} payload is not a valid glTF binary (missing 'glTF' magic header).",
+                code="IMAGE_TO_3D_INVALID_GLB",
+                status_code=422,
+            )
+        gltf_ver, declared_len = struct.unpack("<II", glb_bytes[4:12])
+        if gltf_ver != 2 or declared_len != byte_len:
+            raise ImageTo3DProviderError(
+                f"Size {size_label} GLB header invalid (version={gltf_ver}, declared_length={declared_len}, actual={byte_len}).",
+                code="IMAGE_TO_3D_INVALID_GLB",
+                status_code=422,
+            )
+
+        try:
+            gltf = pygltflib.GLTF2.load_from_bytes(glb_bytes)
+            if not gltf.meshes or not gltf.nodes:
+                raise ValueError("GLB contains zero glTF meshes or nodes.")
+            scene = trimesh.load(io.BytesIO(glb_bytes), file_type="glb", force="scene", process=False)
+            geoms = dict(scene.geometry)
+            if not geoms:
+                raise ValueError("Empty trimesh scene.")
+            total_verts = sum(len(m.vertices) for m in geoms.values())
+            total_faces = sum(len(m.faces) for m in geoms.values())
+            if total_verts < 24 or total_faces < 12:
+                raise ValueError(f"Degenerate mesh complexity (vertices={total_verts}, faces={total_faces}).")
+            comb = trimesh.util.concatenate(list(geoms.values()))
+            if not np.isfinite(comb.vertices).all():
+                raise ValueError("Mesh contains non-finite vertex coordinates.")
+            extents = np.asarray(comb.bounds[1] - comb.bounds[0], dtype=np.float64)
+            if float(np.max(extents)) < 0.05 or float(np.max(extents)) > 4.0:
+                raise ValueError(f"Mesh extents {extents.tolist()} m outside plausible garment scale.")
+        except ImageTo3DProviderError:
+            raise
+        except Exception as exc:
+            raise ImageTo3DProviderError(
+                f"Size {size_label} GLB failed structural inspection: {exc}",
+                code="IMAGE_TO_3D_INVALID_GLB",
+                status_code=422,
+            ) from exc
+
+        return {
+            "size": size_label,
+            "sha256": actual_sha,
+            "byte_length": byte_len,
+            "vertex_count": int(total_verts),
+            "face_count": int(total_faces),
+            "component_names": list(geoms.keys()),
+            "extents_m": [round(float(x), 4) for x in extents],
+        }
 
     @classmethod
     def request_reconstruction(
@@ -451,9 +809,152 @@ class AIReconstructionAdapter:
         adapter_name: str = "SwiftTailorAdapter",
         image_records: Optional[List[Dict[str, Any]]] = None,
         options: Optional[Dict[str, Any]] = None,
+        *,
+        garment_id: str = "",
+        sku: str = "",
+        category: str = "T-Shirt",
+        available_sizes: Optional[List[str]] = None,
+        measurements_by_size: Optional[Dict[str, Any]] = None,
+        fabric_properties: Optional[Dict[str, Any]] = None,
+        transport: Optional[httpx.BaseTransport] = None,
     ) -> Dict[str, Any]:
-        # Never expose WEARWISE_IMAGE_TO_3D_ENDPOINT or any configured URL/credential in error messages.
-        raise RuntimeError(
-            "IMAGE_TO_3D_UNAVAILABLE: No active image-to-3D pattern reconstruction provider is supported "
-            "in this environment. Use Method B (parametric pattern and measurements) for 3D geometry."
+        endpoint, api_key, timeout_sec = cls._read_config()
+        if not endpoint or not api_key:
+            # Never expose WEARWISE_IMAGE_TO_3D_ENDPOINT or any configured URL/credential in error messages.
+            raise ImageTo3DUnconfiguredError(
+                "IMAGE_TO_3D_UNAVAILABLE: No active image-to-3D pattern reconstruction provider is supported "
+                "in this environment. Use Method B (parametric pattern and measurements) for 3D geometry."
+            )
+
+        views, excluded_technical = cls.collect_storefront_views(image_records)
+        req_sizes = list(available_sizes or ["S", "M", "L"])
+        req_contract = ImageTo3DRequestContract(
+            request_id=f"i23d-{uuid.uuid4().hex[:16]}",
+            adapter=adapter_name or "SwiftTailorAdapter",
+            garment_id=garment_id or "unknown",
+            sku=sku or "UNKNOWN",
+            category=category or "T-Shirt",
+            available_sizes=req_sizes,
+            views=views,
+            measurements_by_size=measurements_by_size or {},
+            fabric_properties=fabric_properties or {},
+            options=options or {},
         )
+
+        headers = {
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "X-WearWise-Schema": IMAGE_TO_3D_SCHEMA_VERSION,
+            "X-WearWise-Request-Id": req_contract.request_id,
+        }
+
+        try:
+            client_kwargs: Dict[str, Any] = {"timeout": timeout_sec}
+            if transport is not None:
+                client_kwargs["transport"] = transport
+            with httpx.Client(**client_kwargs) as client:
+                resp = client.post(endpoint, json=req_contract.model_dump(), headers=headers)
+        except httpx.TimeoutException as exc:
+            raise ImageTo3DProviderError(
+                f"Configured Image-to-3D provider timed out after {timeout_sec:.0f}s.",
+                code="IMAGE_TO_3D_TIMEOUT",
+                status_code=504,
+            ) from exc
+        except httpx.HTTPError as exc:
+            raise ImageTo3DProviderError(
+                "Failed to connect to the configured Image-to-3D provider.",
+                code="IMAGE_TO_3D_TRANSPORT_ERROR",
+                status_code=502,
+            ) from exc
+
+        if resp.status_code >= 400:
+            raise ImageTo3DProviderError(
+                f"Configured Image-to-3D provider returned HTTP {resp.status_code}.",
+                code="IMAGE_TO_3D_UPSTREAM_HTTP_ERROR",
+                status_code=502,
+            )
+
+        try:
+            raw_json = resp.json()
+            parsed = ImageTo3DResponseContract.model_validate(raw_json)
+        except Exception as exc:
+            safe_detail = _scrub_secret_text(str(exc), [endpoint, api_key])
+            raise ImageTo3DProviderError(
+                f"Image-to-3D provider response failed schema validation: {safe_detail}",
+                code="IMAGE_TO_3D_SCHEMA_ERROR",
+                status_code=422,
+            ) from exc
+
+        submitted_views = [v.viewpoint for v in views]
+        submitted_set = set(submitted_views)
+        bad_geom_views = [v for v in parsed.views_used_for_geometry if v not in submitted_set]
+        bad_tex_views = [v for v in parsed.views_used_for_texture if v not in submitted_set]
+        if bad_geom_views or bad_tex_views:
+            raise ImageTo3DProviderError(
+                "Provider response claimed view provenance not present in submitted storefront views.",
+                code="IMAGE_TO_3D_PROVENANCE_ERROR",
+                status_code=422,
+            )
+
+        missing_sizes = [sz for sz in req_sizes if sz not in parsed.size_variants]
+        if missing_sizes:
+            raise ImageTo3DProviderError(
+                f"Provider response omitted requested sizes: {missing_sizes}.",
+                code="IMAGE_TO_3D_INCOMPLETE_SIZES",
+                status_code=422,
+            )
+
+        validated_variants: Dict[str, Dict[str, Any]] = {}
+        for sz in req_sizes:
+            art = parsed.size_variants[sz]
+            try:
+                glb_bytes = base64.b64decode(art.glb_base64, validate=True)
+            except Exception as exc:
+                raise ImageTo3DProviderError(
+                    f"Size {sz} glb_base64 is not valid base64.",
+                    code="IMAGE_TO_3D_INVALID_GLB",
+                    status_code=422,
+                ) from exc
+            stats = cls.validate_glb_bytes(
+                glb_bytes,
+                expected_sha256=art.sha256,
+                expected_byte_length=art.byte_length,
+                size_label=sz,
+            )
+            validated_variants[sz] = {
+                **stats,
+                "glb_bytes": glb_bytes,
+                "bbox_cm": art.bbox_cm,
+            }
+
+        sanitized_provider = _scrub_secret_text(parsed.provider_name, [endpoint, api_key]).strip()
+        sanitized_model = _scrub_secret_text(parsed.model_version, [endpoint, api_key]).strip()
+        unused_storefront = [
+            {
+                "viewpoint": v.viewpoint,
+                "reason": "not_used_by_provider_for_geometry_or_texture",
+            }
+            for v in views
+            if v.viewpoint not in set(parsed.views_used_for_geometry) and v.viewpoint not in set(parsed.views_used_for_texture)
+        ]
+
+        return {
+            "schema_version": IMAGE_TO_3D_SCHEMA_VERSION,
+            "request_id": req_contract.request_id,
+            "adapter": req_contract.adapter,
+            "provider_name": sanitized_provider,
+            "model_version": sanitized_model,
+            "reconstructed_from_photos": True,
+            "views_submitted": [
+                {"viewpoint": v.viewpoint, "role": v.role, "sha256": v.sha256}
+                for v in views
+            ],
+            "views_used_for_geometry": list(parsed.views_used_for_geometry),
+            "views_used_for_texture": list(parsed.views_used_for_texture),
+            "unused_storefront_views": unused_storefront,
+            "excluded_technical_only_images": excluded_technical,
+            "size_variants": validated_variants,
+            "pattern_metadata": parsed.pattern_metadata.model_dump() if parsed.pattern_metadata else None,
+            "warnings": [_scrub_secret_text(w, [endpoint, api_key]) for w in parsed.warnings],
+        }

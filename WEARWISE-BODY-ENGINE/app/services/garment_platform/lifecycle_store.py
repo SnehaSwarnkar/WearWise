@@ -24,6 +24,10 @@ import pymongo
 from app.db import mongo
 from app.services.garment_platform.asset_manager import GarmentAssetManager
 from app.services.garment_platform.pattern_engine import (
+    AIReconstructionAdapter,
+    ImageTo3DInputError,
+    ImageTo3DProviderError,
+    ImageTo3DUnconfiguredError,
     ParametricPatternBuilder,
     STANDARD_BOXY_CREW_MEASUREMENTS,
 )
@@ -209,6 +213,8 @@ def compute_generation_input_hash(garment_doc: Dict[str, Any]) -> str:
             "pocket_width_cm": garment_doc.get("pattern", {}).get("pocket_width_cm"),
             "pocket_height_cm": garment_doc.get("pattern", {}).get("pocket_height_cm"),
             "cad_path": garment_doc.get("pattern", {}).get("cad_path"),
+            "reconstruction_id": (garment_doc.get("pattern", {}).get("staged_reconstruction") or {}).get("reconstruction_id"),
+            "reconstruction_checksums": (garment_doc.get("pattern", {}).get("staged_reconstruction") or {}).get("asset_checksums"),
         },
         "measurements": garment_doc.get("measurements", {}),
         "fabric_properties": garment_doc.get("fabric_properties", {}),
@@ -265,10 +271,227 @@ def _next_revision_number(garment_doc: Dict[str, Any]) -> int:
     return max_rev + 1
 
 
+def _compute_reconstruction_source_fingerprint(garment_doc: Dict[str, Any]) -> str:
+    """Hash of inputs that invalidate a staged multi-view reconstruction."""
+    storefront_images = sorted(
+        [
+            {"viewpoint": im.get("viewpoint"), "sha256": im.get("sha256"), "role": im.get("role"), "roles": im.get("roles")}
+            for im in garment_doc.get("images_meta", [])
+            if im.get("role") in ("storefront_gallery", "both")
+            or any(r in ("storefront_gallery", "both") for r in (im.get("roles") or []))
+        ],
+        key=lambda x: str(x.get("viewpoint")),
+    )
+    payload = {
+        "sku": garment_doc.get("sku"),
+        "available_sizes": garment_doc.get("available_sizes", ["S", "M", "L"]),
+        "measurements": garment_doc.get("measurements", {}),
+        "fabric_properties": garment_doc.get("fabric_properties", {}),
+        "storefront_images": storefront_images,
+    }
+    return hashlib.sha256(json.dumps(payload, sort_keys=True, default=str).encode("utf-8")).hexdigest()
+
+
+def _load_valid_staged_reconstruction(
+    garment_doc: Dict[str, Any],
+    available_sizes: List[str],
+) -> Optional[Dict[str, Any]]:
+    """Loads staged provider GLB bytes only if they match current storefront/size inputs and pass SHA-256/GLB checks."""
+    pattern_cfg = garment_doc.get("pattern") or {}
+    staged = pattern_cfg.get("staged_reconstruction")
+    if not isinstance(staged, dict):
+        return None
+    if staged.get("source_fingerprint") != _compute_reconstruction_source_fingerprint(garment_doc):
+        return None
+
+    staged_variants = staged.get("size_variants") or {}
+    if any(sz not in staged_variants for sz in available_sizes):
+        return None
+
+    validated_variants: Dict[str, Dict[str, Any]] = {}
+    for sz in available_sizes:
+        info = staged_variants[sz]
+        spath = str(info.get("staging_path") or "")
+        expected_sha = str(info.get("sha256") or "")
+        expected_len = int(info.get("byte_length") or 0)
+        if not spath or not os.path.isfile(spath):
+            return None
+        with open(spath, "rb") as f:
+            raw = f.read()
+        stats = AIReconstructionAdapter.validate_glb_bytes(
+            raw,
+            expected_sha256=expected_sha,
+            expected_byte_length=expected_len,
+            size_label=sz,
+        )
+        validated_variants[sz] = {**stats, "glb_bytes": raw}
+
+    return {
+        **staged,
+        "size_variants": validated_variants,
+    }
+
+
+def _register_revision_glb_asset(
+    *,
+    garment_id: str,
+    sku: str,
+    brand_id: str,
+    revision: int,
+    size_label: str,
+    glb_path: str,
+) -> Dict[str, Any]:
+    sha256 = GarmentAssetManager.compute_sha256(glb_path) or ""
+    byte_size = os.path.getsize(glb_path)
+    asset_id = f"ast-{garment_id[:8]}-r{revision}-{size_label}"
+    asset_url = f"/api/v1/merchant/garments/{garment_id}/revisions/{revision}/assets/{size_label}"
+    asset_doc = {
+        "asset_id": asset_id,
+        "owner_brand_id": brand_id,
+        "garment_id": garment_id,
+        "sku": sku,
+        "revision": revision,
+        "size": size_label,
+        "glb_file": f"{sku}_{size_label}_rev{revision}.glb",
+        "mime_type": "model/gltf-binary",
+        "size_bytes": byte_size,
+        "sha256": sha256,
+        "storage_path": glb_path,
+        "access_classification": "private",
+        "created_at": datetime.now(timezone.utc).isoformat(),
+    }
+    mongo.upsert_document(COLL_ASSETS, {"asset_id": asset_id}, asset_doc)
+    return {**asset_doc, "asset_url": asset_url}
+
+
+def stage_ai_reconstruction_artifacts(
+    garment_doc: Dict[str, Any],
+    brand_id: str,
+    *,
+    adapter_name: str = "SwiftTailorAdapter",
+    options: Optional[Dict[str, Any]] = None,
+    transport: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """
+    Calls the configured external/self-hosted image-to-3D provider with storefront views ONLY,
+    strictly validates returned GLB payloads, and persists revision-neutral staging artifacts.
+    """
+    ensure_garment_indexes()
+    garment_id = garment_doc["id"]
+    sku = garment_doc.get("sku", "UNKNOWN")
+    available_sizes = garment_doc.get("available_sizes", ["S", "M", "L"])
+    meas_dict = garment_doc.get("measurements", STANDARD_BOXY_CREW_MEASUREMENTS)
+    fabric_cfg = garment_doc.get("fabric_properties", {})
+
+    result = AIReconstructionAdapter.request_reconstruction(
+        adapter_name=adapter_name,
+        image_records=garment_doc.get("images_meta", []),
+        options=options,
+        garment_id=garment_id,
+        sku=sku,
+        category=garment_doc.get("category", "T-Shirt"),
+        available_sizes=available_sizes,
+        measurements_by_size=meas_dict,
+        fabric_properties=fabric_cfg,
+        transport=transport,
+    )
+
+    reconstruction_id = f"rec-{uuid.uuid4().hex[:12]}"
+    staging_dir = PRIVATE_STORAGE_ROOT / brand_id / sku / "ai_reconstructed_staging" / reconstruction_id
+    staging_dir.mkdir(parents=True, exist_ok=True)
+
+    staged_variants: Dict[str, Dict[str, Any]] = {}
+    checksums: Dict[str, str] = {}
+    for sz in available_sizes:
+        v = result["size_variants"][sz]
+        glb_bytes = v["glb_bytes"]
+        out_path = str(staging_dir / f"{sku}_{sz}.glb")
+        with open(out_path, "wb") as f:
+            f.write(glb_bytes)
+        checksums[sz] = v["sha256"]
+        staged_variants[sz] = {
+            "staging_path": out_path,
+            "sha256": v["sha256"],
+            "byte_length": v["byte_length"],
+            "vertex_count": v["vertex_count"],
+            "face_count": v["face_count"],
+            "component_names": v["component_names"],
+            "extents_m": v["extents_m"],
+            "bbox_cm": v.get("bbox_cm"),
+        }
+
+    now = datetime.now(timezone.utc).isoformat()
+    staged_meta = {
+        "reconstruction_id": reconstruction_id,
+        "request_id": result["request_id"],
+        "schema_version": result["schema_version"],
+        "adapter": result["adapter"],
+        "provider_name": result["provider_name"],
+        "model_version": result["model_version"],
+        "reconstructed_from_photos": True,
+        "views_submitted": result["views_submitted"],
+        "views_used_for_geometry": result["views_used_for_geometry"],
+        "views_used_for_texture": result["views_used_for_texture"],
+        "unused_storefront_views": result["unused_storefront_views"],
+        "excluded_technical_only_images": result["excluded_technical_only_images"],
+        "pattern_metadata": result.get("pattern_metadata"),
+        "asset_checksums": checksums,
+        "size_variants": staged_variants,
+        "source_fingerprint": _compute_reconstruction_source_fingerprint(garment_doc),
+        "warnings": result.get("warnings", []),
+        "created_at": now,
+    }
+
+    pattern_data = {
+        "pattern_mode": "ai_reconstructed",
+        "construction_type": (garment_doc.get("pattern") or {}).get("construction_type", "multi_view_reconstructed"),
+        "has_cad_data": bool((result.get("pattern_metadata") or {}).get("panels")),
+        "provisional": False,
+        "confidence_label": "AI_RECONSTRUCTED",
+        "reconstruction_id": reconstruction_id,
+        "reconstruction_provider": result["provider_name"],
+        "reconstruction_model_version": result["model_version"],
+        "panels": (result.get("pattern_metadata") or {}).get("panels", []),
+        "seam_relationships": (result.get("pattern_metadata") or {}).get("seam_map", []),
+        "staged_reconstruction": staged_meta,
+        "assumptions_note": (
+            f"Multi-view 3D geometry reconstructed by provider '{result['provider_name']}' "
+            f"({result['model_version']}) using views {', '.join(result['views_used_for_geometry'])}."
+        ),
+        "updated_at": now,
+    }
+
+    update_data: Dict[str, Any] = {
+        "pattern": pattern_data,
+        "step_completed": max(garment_doc.get("step_completed", 1), 3),
+    }
+    update_data.update(mark_downstream_stale(garment_doc, f"Multi-view 3D reconstruction staged ({reconstruction_id})"))
+    mongo.update_document(COLL_GARMENTS, {"id": garment_id}, {"$set": update_data})
+    garment_doc.update(update_data)
+    record_audit_event(
+        garment_id,
+        sku,
+        brand_id,
+        "AI_RECONSTRUCTION_STAGED",
+        {
+            "reconstruction_id": reconstruction_id,
+            "provider_name": result["provider_name"],
+            "model_version": result["model_version"],
+            "views_used_for_geometry": result["views_used_for_geometry"],
+            "excluded_technical_count": len(result["excluded_technical_only_images"]),
+        },
+    )
+    return {
+        "garment": garment_doc,
+        "reconstruction": staged_meta,
+    }
+
+
 def execute_generation_pipeline(
     garment_doc: Dict[str, Any],
     brand_id: str,
     force: bool = False,
+    transport: Optional[Any] = None,
 ) -> Dict[str, Any]:
     """
     Executes the pattern-first S/M/L generation pipeline with idempotency,
@@ -333,6 +556,7 @@ def execute_generation_pipeline(
     meas_dict = garment_doc.get("measurements", STANDARD_BOXY_CREW_MEASUREMENTS)
     pattern_cfg = garment_doc.get("pattern", {})
     fabric_cfg = garment_doc.get("fabric_properties", {})
+    is_ai_reconstructed = str(pattern_cfg.get("pattern_mode") or "").lower() in ("ai_reconstruct", "ai_reconstructed")
 
     rev_dir = PRIVATE_STORAGE_ROOT / brand_id / sku / f"rev_{next_rev}"
     rev_dir.mkdir(parents=True, exist_ok=True)
@@ -342,78 +566,166 @@ def execute_generation_pipeline(
     asset_checksums: Dict[str, str] = {}
     asset_records: List[Dict[str, Any]] = []
     glb_paths_by_size: Dict[str, str] = {}
+    generator_version = "PatternGarmentBuilder-M2RC-v3"
 
     try:
-        from app.services.garment_platform.pattern_garment_builder import PatternGarmentBuilder
+        if is_ai_reconstructed:
+            if not AIReconstructionAdapter.get_provider_status()["configured"]:
+                raise ImageTo3DUnconfiguredError(
+                    "IMAGE_TO_3D_UNAVAILABLE: Configured Image-to-3D provider credentials are not present; "
+                    "cannot fabricate reconstructed geometry."
+                )
 
-        atlas_out_path = str(rev_dir / f"{sku}_atlas_rev{next_rev}.png")
-        atlas_info = PatternGarmentBuilder.synthesize_garment_texture_atlas(
-            out_path=atlas_out_path,
-            images_meta=garment_doc.get("images_meta", []),
-            color_variant=garment_doc.get("color_variant"),
-            fabric_profile=fabric_cfg,
-            sku=sku,
-        )
-        texture_provenance = {
-            "geometry_source": atlas_info["geometry_source"],
-            "geometry_reconstructed_from_photos": atlas_info["geometry_reconstructed_from_photos"],
-            "graphics_and_layout_reconstructed": atlas_info["graphics_and_layout_reconstructed"],
-            "uv_layout_mode": atlas_info["uv_layout_mode"],
-            "uv_layout_shared_torso_sleeves": atlas_info["uv_layout_shared_torso_sleeves"],
-            "atlas_mode": atlas_info["atlas_mode"],
-            "texture_disclaimer": atlas_info["texture_disclaimer"],
-            "source_images_used": atlas_info["source_images_used"],
-            "unused_storefront_views": atlas_info.get("unused_storefront_views", []),
-            "excluded_technical_only_images": atlas_info["excluded_technical_only_images"],
-            "panel_provenance": atlas_info.get("panel_provenance", {}),
-            "atlas_regions_affected": atlas_info["atlas_regions_affected"],
-            "sampled_rgb": atlas_info["sampled_rgb"],
-            "color_variant_used": atlas_info["color_variant_used"],
-            "atlas_file": os.path.basename(atlas_info["atlas_path"]) if atlas_info["atlas_path"] else "garment_texture_diffuse.png",
-        }
+            staged_data = None if force else _load_valid_staged_reconstruction(garment_doc, available_sizes)
+            if staged_data is None:
+                live_res = AIReconstructionAdapter.request_reconstruction(
+                    adapter_name=pattern_cfg.get("adapter", "SwiftTailorAdapter"),
+                    image_records=garment_doc.get("images_meta", []),
+                    options=pattern_cfg.get("options"),
+                    garment_id=garment_id,
+                    sku=sku,
+                    category=garment_doc.get("category", "T-Shirt"),
+                    available_sizes=available_sizes,
+                    measurements_by_size=meas_dict,
+                    fabric_properties=fabric_cfg,
+                    transport=transport,
+                )
+                staged_data = {
+                    "provider_name": live_res["provider_name"],
+                    "model_version": live_res["model_version"],
+                    "schema_version": live_res["schema_version"],
+                    "views_submitted": live_res["views_submitted"],
+                    "views_used_for_geometry": live_res["views_used_for_geometry"],
+                    "views_used_for_texture": live_res["views_used_for_texture"],
+                    "unused_storefront_views": live_res["unused_storefront_views"],
+                    "excluded_technical_only_images": live_res["excluded_technical_only_images"],
+                    "pattern_metadata": live_res.get("pattern_metadata"),
+                    "size_variants": live_res["size_variants"],
+                }
 
-        for sz in available_sizes:
-            size_meas = meas_dict.get(sz, STANDARD_BOXY_CREW_MEASUREMENTS.get(sz, STANDARD_BOXY_CREW_MEASUREMENTS["M"]))
-            out_glb = str(rev_dir / f"{sku}_{sz}_rev{next_rev}.glb")
-            svg_dir = str(rev_dir / "svgs" / sz)
-            mesh = ParametricPatternBuilder.build_3d_geometry(
-                size_meas,
-                sz,
-                out_glb=out_glb,
-                panels_svg_dir=svg_dir,
-                collar_type=pattern_cfg.get("collar_type", "ribbed_crewneck"),
-                pocket_width_cm=pattern_cfg.get("pocket_width_cm"),
-                pocket_height_cm=pattern_cfg.get("pocket_height_cm"),
+            provider_name = staged_data["provider_name"]
+            model_version = staged_data["model_version"]
+            generator_version = f"ImageTo3DProvider-{provider_name}-{model_version}"
+            mongo.update_document(COLL_JOBS, {"job_id": job_id}, {"generator_version": generator_version})
+
+            for sz in available_sizes:
+                v_info = staged_data["size_variants"][sz]
+                glb_bytes = v_info["glb_bytes"]
+                out_glb = str(rev_dir / f"{sku}_{sz}_rev{next_rev}.glb")
+                with open(out_glb, "wb") as f:
+                    f.write(glb_bytes)
+                glb_paths_by_size[sz] = out_glb
+                generated_meshes[sz] = {
+                    "component_names": v_info.get("component_names", []),
+                    "panel_metadata": (staged_data.get("pattern_metadata") or {}).get("panels", []),
+                    "seam_map": (staged_data.get("pattern_metadata") or {}).get("seam_map", []),
+                    "surface_attachments": [],
+                }
+                reg = _register_revision_glb_asset(
+                    garment_id=garment_id,
+                    sku=sku,
+                    brand_id=brand_id,
+                    revision=next_rev,
+                    size_label=sz,
+                    glb_path=out_glb,
+                )
+                if reg["sha256"] != v_info["sha256"]:
+                    raise ImageTo3DProviderError(
+                        f"Persisted GLB checksum mismatch for size {sz} on revision {next_rev}.",
+                        code="IMAGE_TO_3D_CHECKSUM_MISMATCH",
+                        status_code=422,
+                    )
+                asset_checksums[sz] = reg["sha256"]
+                mesh_assets[sz] = reg["asset_url"]
+                asset_records.append(reg)
+
+            texture_provenance = {
+                "geometry_source": "image_to_3d_provider",
+                "geometry_reconstructed_from_photos": True,
+                "reconstruction_provider": provider_name,
+                "reconstruction_model_version": model_version,
+                "reconstruction_schema": staged_data.get("schema_version", "wearwise.image_to_3d.v1"),
+                "graphics_and_layout_reconstructed": True,
+                "uv_layout_mode": "provider_reconstructed_uv",
+                "uv_layout_shared_torso_sleeves": False,
+                "atlas_mode": "provider_reconstructed_multiview",
+                "texture_disclaimer": (
+                    f"3D geometry and surface textures were reconstructed by configured provider "
+                    f"'{provider_name}' ({model_version}) strictly from storefront-eligible views."
+                ),
+                "source_images_used": list(staged_data.get("views_submitted") or []),
+                "views_used_for_geometry": list(staged_data.get("views_used_for_geometry") or []),
+                "views_used_for_texture": list(staged_data.get("views_used_for_texture") or []),
+                "unused_storefront_views": list(staged_data.get("unused_storefront_views") or []),
+                "excluded_technical_only_images": list(staged_data.get("excluded_technical_only_images") or []),
+                "panel_provenance": {
+                    "reconstructed_mesh": {
+                        "mapping_mode": "provider_reconstructed_geometry_and_texture",
+                        "views_used_for_geometry": list(staged_data.get("views_used_for_geometry") or []),
+                        "views_used_for_texture": list(staged_data.get("views_used_for_texture") or []),
+                    }
+                },
+                "color_variant_used": garment_doc.get("color_variant"),
+            }
+        else:
+            from app.services.garment_platform.pattern_garment_builder import PatternGarmentBuilder
+
+            atlas_out_path = str(rev_dir / f"{sku}_atlas_rev{next_rev}.png")
+            atlas_info = PatternGarmentBuilder.synthesize_garment_texture_atlas(
+                out_path=atlas_out_path,
+                images_meta=garment_doc.get("images_meta", []),
+                color_variant=garment_doc.get("color_variant"),
                 fabric_profile=fabric_cfg,
                 sku=sku,
-                texture_atlas_path=atlas_info["atlas_path"],
             )
-            generated_meshes[sz] = mesh
-            glb_paths_by_size[sz] = out_glb
-
-            sha256 = GarmentAssetManager.compute_sha256(out_glb) or ""
-            byte_size = os.path.getsize(out_glb)
-            asset_id = f"ast-{garment_id[:8]}-r{next_rev}-{sz}"
-            asset_checksums[sz] = sha256
-            mesh_assets[sz] = f"/api/v1/merchant/garments/{garment_id}/revisions/{next_rev}/assets/{sz}"
-
-            asset_doc = {
-                "asset_id": asset_id,
-                "owner_brand_id": brand_id,
-                "garment_id": garment_id,
-                "sku": sku,
-                "revision": next_rev,
-                "size": sz,
-                "glb_file": f"{sku}_{sz}_rev{next_rev}.glb",
-                "mime_type": "model/gltf-binary",
-                "size_bytes": byte_size,
-                "sha256": sha256,
-                "storage_path": out_glb,
-                "access_classification": "private",
-                "created_at": datetime.now(timezone.utc).isoformat(),
+            texture_provenance = {
+                "geometry_source": atlas_info["geometry_source"],
+                "geometry_reconstructed_from_photos": atlas_info["geometry_reconstructed_from_photos"],
+                "graphics_and_layout_reconstructed": atlas_info["graphics_and_layout_reconstructed"],
+                "uv_layout_mode": atlas_info["uv_layout_mode"],
+                "uv_layout_shared_torso_sleeves": atlas_info["uv_layout_shared_torso_sleeves"],
+                "atlas_mode": atlas_info["atlas_mode"],
+                "texture_disclaimer": atlas_info["texture_disclaimer"],
+                "source_images_used": atlas_info["source_images_used"],
+                "unused_storefront_views": atlas_info.get("unused_storefront_views", []),
+                "excluded_technical_only_images": atlas_info["excluded_technical_only_images"],
+                "panel_provenance": atlas_info.get("panel_provenance", {}),
+                "atlas_regions_affected": atlas_info["atlas_regions_affected"],
+                "sampled_rgb": atlas_info["sampled_rgb"],
+                "color_variant_used": atlas_info["color_variant_used"],
+                "atlas_file": os.path.basename(atlas_info["atlas_path"]) if atlas_info["atlas_path"] else "garment_texture_diffuse.png",
             }
-            mongo.upsert_document(COLL_ASSETS, {"asset_id": asset_id}, asset_doc)
-            asset_records.append(asset_doc)
+
+            for sz in available_sizes:
+                size_meas = meas_dict.get(sz, STANDARD_BOXY_CREW_MEASUREMENTS.get(sz, STANDARD_BOXY_CREW_MEASUREMENTS["M"]))
+                out_glb = str(rev_dir / f"{sku}_{sz}_rev{next_rev}.glb")
+                svg_dir = str(rev_dir / "svgs" / sz)
+                mesh = ParametricPatternBuilder.build_3d_geometry(
+                    size_meas,
+                    sz,
+                    out_glb=out_glb,
+                    panels_svg_dir=svg_dir,
+                    collar_type=pattern_cfg.get("collar_type", "ribbed_crewneck"),
+                    pocket_width_cm=pattern_cfg.get("pocket_width_cm"),
+                    pocket_height_cm=pattern_cfg.get("pocket_height_cm"),
+                    fabric_profile=fabric_cfg,
+                    sku=sku,
+                    texture_atlas_path=atlas_info["atlas_path"],
+                )
+                generated_meshes[sz] = mesh
+                glb_paths_by_size[sz] = out_glb
+
+                reg = _register_revision_glb_asset(
+                    garment_id=garment_id,
+                    sku=sku,
+                    brand_id=brand_id,
+                    revision=next_rev,
+                    size_label=sz,
+                    glb_path=out_glb,
+                )
+                asset_checksums[sz] = reg["sha256"]
+                mesh_assets[sz] = reg["asset_url"]
+                asset_records.append(reg)
 
         # Save pattern_components.json & seam_edge_map.json for canonical size M (or first available)
         ref_sz = "M" if "M" in generated_meshes else available_sizes[0]
@@ -478,21 +790,35 @@ def execute_generation_pipeline(
             },
         )
 
-        pipeline_stages = [
-            {"stage": 1, "name": "Pattern boundary extraction", "status": "completed", "details": f"7 panels defined ({pattern_cfg.get('pattern_mode', 'parametric')})"},
-            {"stage": 2, "name": "Seam relationship graph resolution", "status": "completed", "details": f"{len(ref_mesh.get('seam_map', []))} topological seams mapped"},
-            {"stage": 3, "name": "Size variant grading", "status": "completed", "details": f"Graded sizes: {', '.join(available_sizes)}"},
-            {"stage": 4, "name": "2D panel triangulation and remeshing", "status": "completed", "details": "Structured manifold panel grids"},
-            {"stage": 5, "name": "3D spatial seam stitching", "status": "completed", "details": "Pattern-first 3D assembly"},
-            {"stage": 6, "name": "Non-watertight cloth topology check", "status": "completed", "details": f"Euler={ref_mesh.get('euler_characteristic', -2)}"},
-            {"stage": 7, "name": "Open boundary edge tagging", "status": "completed", "details": "Neckline, cuffs, hem open boundaries tagged"},
-            {"stage": 8, "name": "UV unwrapping and seam preservation", "status": "completed", "details": f"UV bounds [0,1] validated ({atlas_info.get('uv_layout_mode', 'disjoint_7_panel_v2')})"},
-            {"stage": 9, "name": "PBR diffuse & roughness atlas baking", "status": "completed", "details": f"{atlas_info['atlas_mode']} ({fabric_cfg.get('name', 'Waffle Knit')})"},
-            {"stage": 10, "name": "Static mannequin spatial registration", "status": "completed", "details": "Static A-pose clearance verified"},
-            {"stage": 11, "name": "Fabric physics metadata binding", "status": "completed", "details": f"{fabric_cfg.get('gsm', 240)} GSM bound"},
-            {"stage": 12, "name": "SHA-256 asset checksum compilation", "status": "completed", "details": f"{len(asset_checksums)} GLBs hashed"},
-            {"stage": 13, "name": "Digital garment package verification", "status": "completed" if qa_passed else "failed", "details": f"QA: {qa_report.get('overall_status')}"},
-        ]
+        if is_ai_reconstructed:
+            pipeline_stages = [
+                {"stage": 1, "name": "Storefront-safe multi-view filtering", "status": "completed", "details": f"Submitted views: {', '.join(texture_provenance.get('views_used_for_geometry') or [])}"},
+                {"stage": 2, "name": "Provider contract & binary verification", "status": "completed", "details": f"{generator_version} GLB & SHA-256 verified"},
+                {"stage": 3, "name": "Size variant asset registration", "status": "completed", "details": f"Registered sizes: {', '.join(available_sizes)}"},
+                {"stage": 4, "name": "Reconstructed mesh topology inspection", "status": "completed", "details": "Open shell & manifold/degenerate triangle check"},
+                {"stage": 5, "name": "Wearable bounding envelope check", "status": "completed", "details": "Size proportions bounded against mannequin"},
+                {"stage": 6, "name": "UV & PBR texture inspection", "status": "completed", "details": "Embedded baseColorTexture & [0,1] UV bounds checked"},
+                {"stage": 7, "name": "Static mannequin spatial clearance", "status": "completed", "details": "Baseline A-pose penetration check"},
+                {"stage": 8, "name": "Fabric physics metadata binding", "status": "completed", "details": f"{fabric_cfg.get('gsm', 240)} GSM bound"},
+                {"stage": 9, "name": "SHA-256 asset checksum compilation", "status": "completed", "details": f"{len(asset_checksums)} GLBs hashed"},
+                {"stage": 10, "name": "Digital garment package verification", "status": "completed" if qa_passed else "failed", "details": f"QA: {qa_report.get('overall_status')}"},
+            ]
+        else:
+            pipeline_stages = [
+                {"stage": 1, "name": "Pattern boundary extraction", "status": "completed", "details": f"7 panels defined ({pattern_cfg.get('pattern_mode', 'parametric')})"},
+                {"stage": 2, "name": "Seam relationship graph resolution", "status": "completed", "details": f"{len(ref_mesh.get('seam_map', []))} topological seams mapped"},
+                {"stage": 3, "name": "Size variant grading", "status": "completed", "details": f"Graded sizes: {', '.join(available_sizes)}"},
+                {"stage": 4, "name": "2D panel triangulation and remeshing", "status": "completed", "details": "Structured manifold panel grids"},
+                {"stage": 5, "name": "3D spatial seam stitching", "status": "completed", "details": "Pattern-first 3D assembly"},
+                {"stage": 6, "name": "Non-watertight cloth topology check", "status": "completed", "details": f"Euler={ref_mesh.get('euler_characteristic', -2)}"},
+                {"stage": 7, "name": "Open boundary edge tagging", "status": "completed", "details": "Neckline, cuffs, hem open boundaries tagged"},
+                {"stage": 8, "name": "UV unwrapping and seam preservation", "status": "completed", "details": f"UV bounds [0,1] validated ({atlas_info.get('uv_layout_mode', 'disjoint_7_panel_v2')})"},
+                {"stage": 9, "name": "PBR diffuse & roughness atlas baking", "status": "completed", "details": f"{atlas_info['atlas_mode']} ({fabric_cfg.get('name', 'Waffle Knit')})"},
+                {"stage": 10, "name": "Static mannequin spatial registration", "status": "completed", "details": "Static A-pose clearance verified"},
+                {"stage": 11, "name": "Fabric physics metadata binding", "status": "completed", "details": f"{fabric_cfg.get('gsm', 240)} GSM bound"},
+                {"stage": 12, "name": "SHA-256 asset checksum compilation", "status": "completed", "details": f"{len(asset_checksums)} GLBs hashed"},
+                {"stage": 13, "name": "Digital garment package verification", "status": "completed" if qa_passed else "failed", "details": f"QA: {qa_report.get('overall_status')}"},
+            ]
 
         size_variants_meta = {
             sz: {
@@ -514,7 +840,7 @@ def execute_generation_pipeline(
             "parent_revision": garment_doc.get("revision") if next_rev > 1 else None,
             "job_id": job_id,
             "input_hash": input_hash,
-            "generator_version": "PatternGarmentBuilder-M2RC-v3",
+            "generator_version": generator_version,
             "status": rev_status,
             "immutable": True,
             "source_pattern": pattern_cfg,

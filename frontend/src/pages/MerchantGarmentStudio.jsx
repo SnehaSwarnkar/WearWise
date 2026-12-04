@@ -10,6 +10,8 @@ import {
   deleteGarmentImage,
   uploadCADPattern,
   saveGuidedPattern,
+  requestAIRepairPattern,
+  fetchImageTo3DCapability,
   saveMeasurements,
   fetchFabricPresets,
   saveFabricProps,
@@ -118,6 +120,7 @@ export default function MerchantGarmentStudio({ embedded = false } = {}) {
 
   // Step 3: Pattern & Construction
   const [patternMethodTab, setPatternMethodTab] = useState('guided'); // 'guided', 'cad', 'ai'
+  const [imageTo3DCapability, setImageTo3DCapability] = useState({ configured: false, provider_mode: 'unconfigured' });
   const [patternSpec, _setPatternSpecState] = useState({
     pattern_mode: 'parametric',
     construction_type: 'boxy_drop_shoulder',
@@ -249,7 +252,12 @@ export default function MerchantGarmentStudio({ embedded = false } = {}) {
     });
     setUploadedImages(g.images ? { ...EMPTY_UPLOAD_SLOTS, ...g.images } : { ...EMPTY_UPLOAD_SLOTS });
     setImagesMeta(Array.isArray(g.images_meta) ? g.images_meta : []);
-    if (g.pattern) _setPatternSpecState(g.pattern);
+    if (g.pattern) {
+      _setPatternSpecState(g.pattern);
+      if (g.pattern.pattern_mode === 'ai_reconstructed') {
+        setPatternMethodTab('ai');
+      }
+    }
     if (g.measurements) _setMeasurementsTableState(g.measurements);
     if (g.fabric_properties) _setFabricPropsState(g.fabric_properties);
     if (g.status) setGarmentStatus(g.status);
@@ -284,6 +292,12 @@ export default function MerchantGarmentStudio({ embedded = false } = {}) {
         }
       })
       .catch((err) => console.warn('Could not load merchant garments:', err));
+
+    fetchImageTo3DCapability()
+      .then((cap) => {
+        if (cap && typeof cap === 'object') setImageTo3DCapability(cap);
+      })
+      .catch(() => {});
   }, []);
 
   // Only allow the built-in rev3 prototype candidate on an untouched pristine TSH-WW-CREW-001 seed record.
@@ -450,6 +464,26 @@ export default function MerchantGarmentStudio({ embedded = false } = {}) {
       });
       applyGarmentDoc(resp.garment);
       showFeedback('Method B: Guided pattern synthesized with explicit 2D panels and seams.');
+      setActiveStep(4);
+    } catch (err) {
+      showFeedback(err.message, true);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  // Step 3: Multi-View Photo-to-3D Reconstruction (Method C — configured provider only)
+  const handleTriggerAIReconstruction = async () => {
+    if (!garmentId) {
+      showFeedback('Save product identity and upload storefront viewpoint photos first.', true);
+      return;
+    }
+    setLoading(true);
+    try {
+      const resp = await requestAIRepairPattern(garmentId, { adapter: 'SwiftTailorAdapter' });
+      applyGarmentDoc(resp.garment);
+      const views = (resp.reconstruction?.views_used_for_geometry || []).join(', ');
+      showFeedback(`Method C: Multi-view 3D reconstruction staged (${views || 'storefront views'}). Proceed to Step 6 to compile QA.`);
       setActiveStep(4);
     } catch (err) {
       showFeedback(err.message, true);
@@ -1253,34 +1287,61 @@ export default function MerchantGarmentStudio({ embedded = false } = {}) {
               </div>
             )}
 
-            {/* Tab 3: Method C (Honest Photo-to-3D Capability Status) */}
+            {/* Tab 3: Method C (Provider-Neutral Photo-to-3D Reconstruction Seam) */}
             {patternMethodTab === 'ai' && (
-              <div className="method-content-box" data-testid="method-c-unconfigured-notice">
-                <div
-                  style={{
-                    padding: '12px 14px',
-                    borderRadius: '8px',
-                    border: '1px solid #f59e0b',
-                    background: '#fffbeb',
-                    color: '#92400e',
-                    fontSize: '13px',
-                    lineHeight: 1.55,
-                    marginBottom: '14px',
-                  }}
-                >
-                  <strong>Image-to-3D Geometry Reconstruction Is Not Configured:</strong> Local image-to-CAD geometry inference is disabled so uploaded photos never produce fabricated AI reconstruction claims.
-                  <br />
-                  WearWise synthesizes parametric 7-panel geometry strictly from <strong>Method B pattern settings + Step 4 measurements</strong> (photos never reconstruct 3D garment shape). Across a strictly <strong>disjoint 7-panel UV layout</strong>, cleanly isolated studio <code>front</code> and <code>back</code> storefront photos map independently onto <code>PANEL-FRONT-TORSO</code> and <code>PANEL-BACK-TORSO</code>, while sleeves, pocket, collar, cuffs, and hem use disclosed fabric/color swatch fallbacks. Side views are never guessed as sleeves, and private <code>technical_reference</code>-only images are excluded from published GLBs.
+              imageTo3DCapability?.configured ? (
+                <div className="method-content-box" data-testid="method-c-configured-panel">
+                  <div
+                    style={{
+                      padding: '12px 14px',
+                      borderRadius: '8px',
+                      border: '1px solid #0284c7',
+                      background: '#f0f9ff',
+                      color: '#0c4a6e',
+                      fontSize: '13px',
+                      lineHeight: 1.55,
+                      marginBottom: '14px',
+                    }}
+                  >
+                    <strong>Multi-View Photo-to-3D Provider Configured:</strong> WearWise will submit only storefront-eligible views (<code>front</code>, <code>back</code>, <code>left_side</code>, <code>right_side</code> with role <code>storefront_gallery</code> or <code>both</code>) plus Step 4/5 specifications. Private <code>technical_reference</code>-only uploads are never transmitted.
+                  </div>
+                  <button
+                    type="button"
+                    className="btn-primary-merchant"
+                    disabled={loading || !garmentId}
+                    onClick={handleTriggerAIReconstruction}
+                  >
+                    <Sparkles size={16} /> RECONSTRUCT 3D FROM STOREFRONT VIEWS
+                  </button>
                 </div>
+              ) : (
+                <div className="method-content-box" data-testid="method-c-unconfigured-notice">
+                  <div
+                    style={{
+                      padding: '12px 14px',
+                      borderRadius: '8px',
+                      border: '1px solid #f59e0b',
+                      background: '#fffbeb',
+                      color: '#92400e',
+                      fontSize: '13px',
+                      lineHeight: 1.55,
+                      marginBottom: '14px',
+                    }}
+                  >
+                    <strong>Image-to-3D Geometry Reconstruction Is Not Configured:</strong> Local image-to-CAD geometry inference is disabled so uploaded photos never produce fabricated AI reconstruction claims.
+                    <br />
+                    WearWise synthesizes parametric 7-panel geometry strictly from <strong>Method B pattern settings + Step 4 measurements</strong> (photos never reconstruct 3D garment shape). Across a strictly <strong>disjoint 7-panel UV layout</strong>, cleanly isolated studio <code>front</code> and <code>back</code> storefront photos map independently onto <code>PANEL-FRONT-TORSO</code> and <code>PANEL-BACK-TORSO</code>, while sleeves, pocket, collar, cuffs, and hem use disclosed fabric/color swatch fallbacks. Side views are never guessed as sleeves, and private <code>technical_reference</code>-only images are excluded from published GLBs.
+                  </div>
 
-                <button
-                  type="button"
-                  className="btn-secondary-merchant"
-                  onClick={() => setPatternMethodTab('guided')}
-                >
-                  <Sparkles size={16} /> USE PARAMETRIC PATTERN + PHOTO TEXTURES (METHOD B)
-                </button>
-              </div>
+                  <button
+                    type="button"
+                    className="btn-secondary-merchant"
+                    onClick={() => setPatternMethodTab('guided')}
+                  >
+                    <Sparkles size={16} /> USE PARAMETRIC PATTERN + PHOTO TEXTURES (METHOD B)
+                  </button>
+                </div>
+              )
             )}
 
             {/* Pattern Panels & Seams Overview */}
@@ -1879,7 +1940,10 @@ export default function MerchantGarmentStudio({ embedded = false } = {}) {
                                 )}
                               </div>
                               <div>
-                                <strong>Geometry:</strong> <code>{texProv.geometry_source || 'parametric_pattern_and_measurements'}</code> (not reconstructed from photos)
+                                <strong>Geometry:</strong> <code>{texProv.geometry_source || 'parametric_pattern_and_measurements'}</code>{' '}
+                                {texProv.geometry_reconstructed_from_photos
+                                  ? `(reconstructed from storefront views via ${texProv.reconstruction_provider || 'configured provider'})`
+                                  : '(not reconstructed from photos)'}
                               </div>
                               <div>
                                 <strong>Storefront Sources Used:</strong>{' '}

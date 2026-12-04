@@ -29,6 +29,9 @@ from app.services.garment_platform.pattern_engine import (
     CADPatternValidator,
     ParametricPatternBuilder,
     AIReconstructionAdapter,
+    ImageTo3DInputError,
+    ImageTo3DProviderError,
+    ImageTo3DUnconfiguredError,
     STANDARD_BOXY_CREW_MEASUREMENTS,
 )
 from app.services.garment_platform.qa_engine import GarmentQAEngine
@@ -50,6 +53,7 @@ from app.services.garment_platform.lifecycle_store import (
     publish_revision,
     record_audit_event,
     rollback_revision,
+    stage_ai_reconstruction_artifacts,
 )
 
 logger = logging.getLogger("wearwise.merchant_garments")
@@ -302,6 +306,12 @@ def get_fabric_presets():
         "presets": FABRIC_PRESETS,
         "disclaimer": "PROVISIONAL PRESETS: Physical behavior calibrated against standard textile benchmarks. For production garments, measure fabric specimens on Kawabata KES-FB or FAST testing systems."
     }
+
+
+@router.get("/capabilities/image-to-3d")
+def get_image_to_3d_capability(auth_brand_id: uuid.UUID = Depends(get_current_brand_id)):
+    """Returns secret-free readiness state for external multi-view photo-to-3D reconstruction."""
+    return AIReconstructionAdapter.get_provider_status()
 
 
 def _resolve_prototype_candidate_dir(sku: str, revision: str = "rev3") -> Path:
@@ -848,9 +858,9 @@ def ai_reconstruct_pattern(
     auth_brand_id: uuid.UUID = Depends(get_current_brand_id),
 ):
     """
-    Step 3 (Method C): Image-to-3D CAD pattern reconstruction endpoint.
-    Fails closed (501) unless a genuine external image-to-3D provider is configured,
-    never returning hardcoded parametric dimensions disguised as AI_RECONSTRUCTED geometry.
+    Step 3 (Method C): Provider-neutral multi-view image-to-3D garment reconstruction endpoint.
+    Fails closed (501 IMAGE_TO_3D_UNAVAILABLE) unless WEARWISE_IMAGE_TO_3D_ENDPOINT and
+    WEARWISE_IMAGE_TO_3D_API_KEY are configured, and only submits storefront-safe views.
     """
     garment = _require_owned_garment(garment_id, auth_brand_id)
     images_meta = garment.get("images_meta", [])
@@ -861,10 +871,29 @@ def ai_reconstruct_pattern(
         )
 
     try:
-        res = AIReconstructionAdapter.request_reconstruction(
+        return stage_ai_reconstruction_artifacts(
+            garment_doc=garment,
+            brand_id=str(auth_brand_id),
             adapter_name=payload.adapter,
-            image_records=images_meta,
             options=payload.options,
+        )
+    except ImageTo3DUnconfiguredError:
+        raise HTTPException(
+            status_code=501,
+            detail={
+                "code": "IMAGE_TO_3D_UNAVAILABLE",
+                "message": "Image-to-3D pattern reconstruction is not active in this environment. Use Method B (parametric pattern and measurements) for 3D geometry.",
+            },
+        )
+    except ImageTo3DInputError as exc:
+        raise HTTPException(
+            status_code=400,
+            detail={"code": "IMAGE_TO_3D_INPUT_ERROR", "message": str(exc)},
+        )
+    except ImageTo3DProviderError as exc:
+        raise HTTPException(
+            status_code=exc.status_code,
+            detail={"code": exc.code, "message": str(exc)},
         )
     except RuntimeError:
         raise HTTPException(
@@ -874,7 +903,6 @@ def ai_reconstruct_pattern(
                 "message": "Image-to-3D pattern reconstruction is not active in this environment. Use Method B (parametric pattern and measurements) for 3D geometry.",
             },
         )
-    return res
 
 
 @router.post("/{garment_id}/measurements")
@@ -982,11 +1010,27 @@ def generate_3d_digital_garment(
     auth_brand_id: uuid.UUID = Depends(get_current_brand_id),
 ):
     """
-    Step 6: Executes the Pattern-First S/M/L Generation & QA Pipeline, storing
-    private revision-scoped assets in MongoDB + private filesystem storage.
+    Step 6: Executes the Pattern-First (or configured Image-to-3D) S/M/L Generation & QA Pipeline,
+    storing private revision-scoped assets in MongoDB + private filesystem storage.
     """
     garment = _require_owned_garment(garment_id, auth_brand_id)
-    return execute_generation_pipeline(garment, str(auth_brand_id), force=force)
+    try:
+        return execute_generation_pipeline(garment, str(auth_brand_id), force=force)
+    except ImageTo3DUnconfiguredError as exc:
+        raise HTTPException(
+            status_code=501,
+            detail={"code": "IMAGE_TO_3D_UNAVAILABLE", "message": str(exc)},
+        )
+    except ImageTo3DInputError as exc:
+        raise HTTPException(
+            status_code=400,
+            detail={"code": "IMAGE_TO_3D_INPUT_ERROR", "message": str(exc)},
+        )
+    except ImageTo3DProviderError as exc:
+        raise HTTPException(
+            status_code=exc.status_code,
+            detail={"code": exc.code, "message": str(exc)},
+        )
 
 
 @router.get("/{garment_id}/revisions")
@@ -1167,7 +1211,7 @@ def _sanitize_shopper_texture_provenance(raw_prov: Optional[Dict[str, Any]]) -> 
             "source_viewpoint": info.get("source_viewpoint"),
             "fallback_reason": info.get("fallback_reason"),
         }
-    return {
+    sanitized = {
         "atlas_mode": raw_prov.get("atlas_mode"),
         "uv_layout_mode": raw_prov.get("uv_layout_mode"),
         "geometry_source": raw_prov.get("geometry_source", "parametric_pattern_and_measurements"),
@@ -1183,6 +1227,12 @@ def _sanitize_shopper_texture_provenance(raw_prov: Optional[Dict[str, Any]]) -> 
         "color_variant_used": raw_prov.get("color_variant_used"),
         "texture_disclaimer": raw_prov.get("texture_disclaimer"),
     }
+    if sanitized["geometry_reconstructed_from_photos"]:
+        sanitized["reconstruction_provider"] = raw_prov.get("reconstruction_provider")
+        sanitized["reconstruction_model_version"] = raw_prov.get("reconstruction_model_version")
+        sanitized["views_used_for_geometry"] = list(raw_prov.get("views_used_for_geometry") or [])
+        sanitized["views_used_for_texture"] = list(raw_prov.get("views_used_for_texture") or [])
+    return sanitized
 
 
 def _get_verified_revision_doc(garment_id: Optional[str], revision: int) -> Optional[Dict[str, Any]]:

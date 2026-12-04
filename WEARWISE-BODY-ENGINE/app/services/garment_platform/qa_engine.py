@@ -365,7 +365,9 @@ class GarmentQAEngine:
         }
 
         available_sizes = garment_doc.get("available_sizes", ["S", "M", "L"])
+        is_reconstructed = str(pattern.get("pattern_mode") or "").lower() in ("ai_reconstruct", "ai_reconstructed")
         variant_details = {}
+        embedded_texture_samples: List[Dict[str, Any]] = []
 
         for sz in available_sizes:
             glb_path = (glb_paths_by_size or {}).get(sz) or os.path.join(garment_dir, f"{sku}_{sz}.glb")
@@ -374,7 +376,11 @@ class GarmentQAEngine:
                 qa_report["publication_gate"]["blocking_issues"].append(f"Missing 3D GLB for Size {sz} ({glb_filename})")
                 continue
 
-            geom_check = cls._inspect_mesh_geometry(glb_path, sz)
+            geom_check = (
+                cls._inspect_mesh_geometry_reconstructed(glb_path, sz)
+                if is_reconstructed
+                else cls._inspect_mesh_geometry(glb_path, sz)
+            )
             qa_report["geometry_qa"][sz] = geom_check
             if not geom_check["passed"]:
                 qa_report["publication_gate"]["blocking_issues"].append(
@@ -382,15 +388,20 @@ class GarmentQAEngine:
                 )
 
             spec = measurements.get(sz, {})
-            meas_check = cls._inspect_mesh_measurements(glb_path, geom_check, spec, sz)
+            meas_check = (
+                cls._inspect_mesh_measurements_reconstructed(glb_path, geom_check, spec, sz)
+                if is_reconstructed
+                else cls._inspect_mesh_measurements(glb_path, geom_check, spec, sz)
+            )
             qa_report["measurement_qa"][sz] = meas_check
             if not meas_check["passed"]:
                 qa_report["publication_gate"]["blocking_issues"].append(
                     f"Size {sz} failed measurement QA: {'; '.join(meas_check.get('errors', []))}"
                 )
 
-            mat_check = cls._inspect_material_and_uv(glb_path)
+            mat_check = cls._inspect_material_and_uv(glb_path, min_tex_res=512 if is_reconstructed else 1024)
             qa_report["material_uv_qa"][sz] = mat_check
+            embedded_texture_samples.extend(mat_check.get("embedded_images") or [])
             if not mat_check.get("passed"):
                 qa_report["publication_gate"]["blocking_issues"].append(
                     f"Size {sz} failed material/UV QA: {'; '.join(mat_check.get('errors', []))}"
@@ -431,13 +442,27 @@ class GarmentQAEngine:
         else:
             qa_report["variant_qa"] = {"distinct_geometries": len(variant_details) == 1, "size_variants": variant_details}
 
-        atlas_candidates = [
-            os.path.join(garment_dir, "garment_texture_diffuse.png"),
-            os.path.join(os.path.dirname(__file__), "..", "..", "..", "..", "frontend", "public", "garments", "garment_texture_diffuse.png"),
-            os.path.join(os.getcwd(), "artifacts", "garments", "garment_texture_diffuse.png"),
-        ]
-        atlas_path = next((p for p in atlas_candidates if os.path.exists(p)), atlas_candidates[0])
-        texture_check = cls._inspect_texture_atlas(atlas_path)
+        if is_reconstructed:
+            if embedded_texture_samples:
+                first_img = embedded_texture_samples[0]
+                w, h = first_img.get("size", [0, 0])
+                texture_check = {
+                    "passed": w >= 512 and h >= 512,
+                    "source": "glb_embedded_pbr_texture",
+                    "resolution": f"{w}x{h}",
+                    "channels": first_img.get("mode", "RGBA"),
+                    "is_pbr_ready": w >= 512 and h >= 512 and first_img.get("mode") in ["RGB", "RGBA"],
+                }
+            else:
+                texture_check = {"passed": False, "error": "Reconstructed GLBs missing embedded PBR texture image."}
+        else:
+            atlas_candidates = [
+                os.path.join(garment_dir, "garment_texture_diffuse.png"),
+                os.path.join(os.path.dirname(__file__), "..", "..", "..", "..", "frontend", "public", "garments", "garment_texture_diffuse.png"),
+                os.path.join(os.getcwd(), "artifacts", "garments", "garment_texture_diffuse.png"),
+            ]
+            atlas_path = next((p for p in atlas_candidates if os.path.exists(p)), atlas_candidates[0])
+            texture_check = cls._inspect_texture_atlas(atlas_path)
         qa_report["texture_qa"] = texture_check
         if not texture_check["passed"]:
             qa_report["publication_gate"]["blocking_issues"].append(f"Texture QA failed: {texture_check.get('error')}")
@@ -625,6 +650,103 @@ class GarmentQAEngine:
             "incompatible_seams": incompat_seams,
             "outline_checks": outline_checks,
             "pattern_2d_dimension_checks": dim_2d_results,
+            "errors": errors,
+        }
+
+    @classmethod
+    def _inspect_mesh_geometry_reconstructed(cls, glb_path: str, size_label: str) -> Dict[str, Any]:
+        """Inspects provider-reconstructed GLB geometry without requiring fixed 7-panel node names."""
+        errors: List[str] = []
+        try:
+            scene = trimesh.load(glb_path, force="scene", process=False)
+            geoms = dict(scene.geometry)
+            if not geoms:
+                return {"passed": False, "errors": ["Empty GLB scene"]}
+
+            garment_verts = sum(len(m.vertices) for m in geoms.values())
+            garment_faces = sum(len(m.faces) for m in geoms.values())
+            if garment_verts < 24 or garment_faces < 12:
+                errors.append(f"Insufficient reconstructed geometry complexity (v={garment_verts}, f={garment_faces}).")
+
+            all_comb = trimesh.util.concatenate(list(geoms.values()))
+            all_welded = trimesh.Trimesh(vertices=all_comb.vertices, faces=all_comb.faces, process=True)
+            if not np.isfinite(all_welded.vertices).all():
+                errors.append("Reconstructed mesh contains non-finite coordinates.")
+            if all_welded.is_watertight:
+                errors.append("Reconstructed garment mesh is watertight; expected open neck, hem, or sleeve boundaries.")
+
+            degenerate_count = int(np.sum(all_welded.area_faces < 1e-10))
+            if degenerate_count > 0:
+                errors.append(f"Found {degenerate_count} degenerate zero-area triangles.")
+
+            unique_edges, counts = np.unique(all_welded.edges_sorted, axis=0, return_counts=True)
+            non_manifold_edges = int(np.sum(counts > 2))
+            if non_manifold_edges > 0:
+                errors.append(f"Found {non_manifold_edges} non-manifold edges on reconstructed mesh.")
+
+            bmin, bmax = all_welded.bounds[0], all_welded.bounds[1]
+            extents = np.asarray(bmax - bmin, dtype=np.float64)
+            if float(np.max(extents)) < 0.15 or float(np.max(extents)) > 3.0 or float(np.min(extents)) < 0.05:
+                errors.append(f"Reconstructed bounding box extents {extents.tolist()} m outside wearable garment bounds.")
+
+            euler_char = len(all_welded.vertices) - len(all_welded.edges_unique) + len(all_welded.faces)
+            return {
+                "passed": len(errors) == 0,
+                "errors": errors,
+                "geometry_inspection_mode": "reconstructed_multiview_mesh",
+                "component_count": len(geoms),
+                "component_names": list(geoms.keys()),
+                "garment_vertex_count": int(garment_verts),
+                "garment_face_count": int(garment_faces),
+                "welded_shell_vertices": int(len(all_welded.vertices)),
+                "welded_shell_edges": int(len(all_welded.edges_unique)),
+                "welded_shell_faces": int(len(all_welded.faces)),
+                "euler_characteristic": int(euler_char),
+                "is_non_watertight": not all_welded.is_watertight,
+                "degenerate_faces_count": degenerate_count,
+                "non_manifold_edges_count": non_manifold_edges,
+                "bounds_min_m": [round(float(x), 4) for x in bmin],
+                "bounds_max_m": [round(float(x), 4) for x in bmax],
+            }
+        except Exception as err:
+            return {"passed": False, "errors": [str(err)], "error": str(err)}
+
+    @classmethod
+    def _inspect_mesh_measurements_reconstructed(
+        cls,
+        glb_path: str,
+        geom_check: Dict[str, Any],
+        spec: Dict[str, Any],
+        size_label: str,
+    ) -> Dict[str, Any]:
+        """Checks coarse 3D bounding-box wearable proportions for photo-reconstructed GLBs."""
+        if not geom_check.get("passed"):
+            return {"passed": False, "errors": ["Geometry check failed; dimensional audit skipped"]}
+
+        bmin = geom_check.get("bounds_min_m") or [0.0, 0.0, 0.0]
+        bmax = geom_check.get("bounds_max_m") or [0.0, 0.0, 0.0]
+        dx_cm = round((float(bmax[0]) - float(bmin[0])) * 100.0, 2)
+        dy_cm = round((float(bmax[1]) - float(bmin[1])) * 100.0, 2)
+        dz_cm = round((float(bmax[2]) - float(bmin[2])) * 100.0, 2)
+        errors: List[str] = []
+
+        if dx_cm < 25.0 or dx_cm > 160.0:
+            errors.append(f"Size {size_label} reconstructed X-width {dx_cm} cm outside [25, 160] cm.")
+        if dy_cm < 30.0 or dy_cm > 160.0:
+            errors.append(f"Size {size_label} reconstructed vertical span {dy_cm} cm outside [30, 160] cm.")
+        if dz_cm < 8.0 or dz_cm > 90.0:
+            errors.append(f"Size {size_label} reconstructed depth {dz_cm} cm outside [8, 90] cm.")
+
+        target_half_chest = float(spec.get("half_chest_width_cm") or 0.0)
+        if target_half_chest > 0 and dx_cm < target_half_chest * 0.75:
+            errors.append(
+                f"Size {size_label} reconstructed width {dx_cm} cm is much smaller than target half-chest {target_half_chest} cm."
+            )
+
+        return {
+            "passed": len(errors) == 0,
+            "measurement_scope": "photo_reconstructed_bbox_envelope",
+            "bounds_cm": {"x_width": dx_cm, "y_height": dy_cm, "z_depth": dz_cm},
             "errors": errors,
         }
 
@@ -851,7 +973,7 @@ class GarmentQAEngine:
         return count
 
     @classmethod
-    def _inspect_material_and_uv(cls, glb_path: str) -> Dict[str, Any]:
+    def _inspect_material_and_uv(cls, glb_path: str, min_tex_res: int = 1024) -> Dict[str, Any]:
         errors: List[str] = []
         gltf = pygltflib.GLTF2().load(glb_path)
         if not gltf.materials:
@@ -888,8 +1010,10 @@ class GarmentQAEngine:
                 raw = blob[off : off + bv.byteLength]
                 pil_img = Image.open(io.BytesIO(raw))
                 w, h = pil_img.size
-                if w < 1024 or h < 1024:
-                    errors.append(f"Embedded texture image resolution {w}x{h} is below 1024x1024 minimum.")
+                if w < min_tex_res or h < min_tex_res:
+                    errors.append(
+                        f"Embedded texture image resolution {w}x{h} is below {min_tex_res}x{min_tex_res} minimum."
+                    )
                 img_summary.append({"size": [w, h], "mode": pil_img.mode, "byteLength": bv.byteLength})
 
         scene = trimesh.load(glb_path, force="scene", process=False)

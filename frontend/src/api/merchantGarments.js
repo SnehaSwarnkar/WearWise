@@ -112,6 +112,16 @@ export async function requestAIRepairPattern(garmentId, payload = {}) {
   return res.json();
 }
 
+export async function fetchImageTo3DCapability() {
+  try {
+    const res = await merchantFetch(`${BASE_URL}/capabilities/image-to-3d`);
+    if (!res.ok) return { configured: false, provider_mode: 'unconfigured' };
+    return await res.json();
+  } catch {
+    return { configured: false, provider_mode: 'unconfigured' };
+  }
+}
+
 export async function saveMeasurements(garmentId, payload) {
   const res = await merchantFetch(`${BASE_URL}/${garmentId}/measurements`, {
     method: 'POST',

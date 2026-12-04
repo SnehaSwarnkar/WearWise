@@ -146,7 +146,16 @@ With explicit user approval, a narrowly scoped, staging-only recovery was execut
 
 ---
 
-## 8. Ordered Next Product-Critical Work
+## 8. Provider-Neutral Garment Photo-to-3D Contract (`wearwise.image_to_3d.v1`)
+
+To allow plugging in an external or self-hosted multi-view garment reconstruction service without fabricating 3D geometry locally (local `torch`/`diffusers` weights and commercial provider credentials remain absent on the 4 GB VRAM workstation):
+- **Environment Gate (Fail-Closed `501`):** `WEARWISE_IMAGE_TO_3D_ENDPOINT` + bearer secret `WEARWISE_IMAGE_TO_3D_API_KEY` (plus `WEARWISE_IMAGE_TO_3D_TIMEOUT_SEC`, clamped `5–300s`, default `60s`) must both be configured; otherwise `GET /api/v1/merchant/garments/capabilities/image-to-3d` reports `configured: false` and `POST /{garment_id}/pattern/ai-reconstruct` / `ai_reconstructed` generation return HTTP `501` (`IMAGE_TO_3D_UNAVAILABLE`) with zero URL/token leakage.
+- **Request Schema (`ImageTo3DRequestContract`):** Sends `schema_version="wearwise.image_to_3d.v1"`, `request_id`, `adapter`, `garment_id`, `sku`, `category`, `available_sizes`, `views` (strictly storefront-safe `front`, `back`, `left_side`, `right_side` whose `role`/`roles` contain `storefront_gallery` or `both`; private `technical_reference`-only views are excluded cleanly before serialization), `measurements_by_size`, `fabric_properties`, and `options`.
+- **Response Schema & Validation (`ImageTo3DResponseContract`):** Requires `schema_version="wearwise.image_to_3d.v1"`, non-empty `provider_name` / `model_version`, explicit `reconstructed_from_photos: true`, `views_used_for_geometry` and `views_used_for_texture` strictly subsetting the submitted storefront views, optional `pattern_metadata`, and `size_variants` covering every requested size (`glb_base64`, `byte_length`, lowercase 64-hex `sha256`). Decoded bytes are checked against GLB `glTF` v2 header/length/size bounds (`1 KB – 50 MB`), SHA-256 checksum parity, and `pygltflib`/`trimesh` scene parseability before entering revision-scoped storage (`PRIVATE_STORAGE_ROOT/<brand>/<sku>/rev_<n>/`) -> `GarmentQAEngine` -> `approve` -> `publish`.
+
+---
+
+## 9. Ordered Next Product-Critical Work
 
 1. **Multi-Category Authored 3D Patterns, Side/Sleeve Mapping & Robust Appearance Validation:** Build true pattern-authored 3D templates for non-tee apparel categories (polos/button shirts, outerwear, dresses, skirts, trousers with lower-body collider integration), extend UV/image appearance mapping cleanly to sleeve/side/trim panels where mesh correspondence is unambiguous, harden appearance isolation beyond uniform studio backdrops (including live browser orbit validation against real merchant photos), and close real DXF/SVG 2D-to-3D synthesis (`Method A`) or validated external reconstruction (`501`).
 2. **Physical Cloth Calibration & Validated Arm Articulation (Separate Track):** Calibrate XPBD cloth parameters and `0°–90°` shoulder/sleeve deformation against physical textile bench data (resolving initial settle transient spikes and pocket Z-fighting) while continuing to treat screen heatmaps as relative mesh deformation until physical textile validation completes.
