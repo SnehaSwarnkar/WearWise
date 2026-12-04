@@ -16,7 +16,9 @@ import {
 } from './clothWorker';
 import {
   applyArticulatedPoseToRig,
+  buildRigPivotData,
   createPoseRigScratch,
+  RigPivotData,
   SimulationLifecycleState,
   SimulationMetrics,
   WeldedClothSolver,
@@ -49,6 +51,7 @@ export class WorkerClothClient {
   private mainBones = new Map<string, THREE.Bone>();
   private mainRestQuats = new Map<string, THREE.Quaternion>();
   private mainRestUpperWorldQuats: { L?: THREE.Quaternion; R?: THREE.Quaternion } = {};
+  private mainRigPivot: RigPivotData | null = null;
   private poseScratch = createPoseRigScratch();
   private currentPose: ArticulationState = { ...NEUTRAL_POSE };
   private targetPose: ArticulationState = { ...NEUTRAL_POSE };
@@ -227,12 +230,15 @@ export class WorkerClothClient {
     this.mainBones.clear();
     this.mainRestQuats.clear();
     this.mainRestUpperWorldQuats = {};
+    this.mainRigPivot = null;
     this.garmentBindings = [];
     avatarRoot.updateMatrixWorld(true);
 
+    let mainSkMesh: THREE.SkinnedMesh | null = null;
     avatarRoot.traverse((obj) => {
       const sk = obj as THREE.SkinnedMesh;
       if (sk.isSkinnedMesh && sk.skeleton) {
+        mainSkMesh = sk;
         const wanted = [
           'spine04', 'spine03', 'spine02', 'spine01',
           'clavicle.L', 'clavicle.R',
@@ -261,6 +267,9 @@ export class WorkerClothClient {
         }
       }
     });
+    if (mainSkMesh) {
+      this.mainRigPivot = buildRigPivotData(mainSkMesh, this.mainBones);
+    }
 
     const spatialMap = new Map<string, number>();
     let nextIdx = 0;
@@ -375,7 +384,14 @@ export class WorkerClothClient {
   }
 
   private applyPoseToMainSkeleton(pose: ArticulationState): void {
-    applyArticulatedPoseToRig(this.mainBones, this.mainRestQuats, this.mainRestUpperWorldQuats, pose, this.poseScratch);
+    applyArticulatedPoseToRig(
+      this.mainBones,
+      this.mainRestQuats,
+      this.mainRestUpperWorldQuats,
+      pose,
+      this.poseScratch,
+      this.mainRigPivot ?? undefined
+    );
   }
 
   public setVisualizationMode(mode: ClothVisualizationMode): void {

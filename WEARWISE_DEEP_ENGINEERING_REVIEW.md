@@ -203,6 +203,19 @@ Reproducing `/try-on` poses `P0` (`0°`), `P2` (`45°`), `P3` (`90°`), and `P6`
   - **Intrinsic Avatar Rig Distortion (Protected Asset Unmodified):** `anny_skinned_male.glb` itself still produces `7.387x` (`P2`), `12.603x` (`P3`), and `36.43x` (`P6`, `lowerarm01` snapping behind torso to `Z=-0.8466 m`) avatar skin stretch solely from its protected GLB bone origins and skin weights.
   - **`PROFILE_B_ATHLETIC_MALE.glb` Zero-Regression Check (`TSH-WW-CREW-001_M.glb`):** `0/2022` penetration across `P0, P2, P3, P6` (`maxStretchRatio` `1.4337`, `1.5526`, `1.7235`, `1.4209`).
 
+### 10.3 Runtime Bone-Pivot Retargeting for Offset-Pivot Rigs (`anny_skinned_male.glb` / `anny_skinned_female.glb`)
+
+- **Root Cause Beyond `a909e9c`:** Even with `a909e9c` aligning garments and skin colliders, rotating `bone.quaternion` on an offset-pivot GLB still rotated vertices around the displaced GLB bone origins (`~0.85 m` at `Z = -0.92 m`), while `anny_skinned_male.glb` also exported rotated per-bone local axes (`lowerarm02` / `wrist` local axes not aligned with `PROFILE_B`), causing `12.603x` (`P3`) and `36.43x` (`P6`) intrinsic avatar mesh shear and `5/2022` (`4.351 mm`) at `P3` + `34/2022` (`17.509 mm`) cuff overlap at `P6`.
+- **Runtime Fix Applied (Zero Protected GLB / Skin-Weight Mutation):**
+  - Exported shared `computeSkinWeightedJointAnchors(skMesh)` in [AnatomicalCollider.ts](frontend/src/experimental_phase10/AnatomicalCollider.ts) computing anatomical joint-seam centers (`JOINT_SEAM_SPEC` + parent seam + weighted centroid fallback) and local offsets `restJointLocal = restBoneWorldInv * restJointWorld`.
+  - Built `buildRigPivotData(skMesh, bones)` in [WeldedClothSolver.ts](frontend/src/experimental_phase10/WeldedClothSolver.ts) and passed it identically in `WeldedClothSolver.ts` (worker/fallback/simulator) and [WorkerClothClient.ts](frontend/src/experimental_phase10/WorkerClothClient.ts) (main-thread GPU skeleton). For any offset-pivot bone (`originW.distanceTo(anchor) > 0.14 m`), `rotateBoneAroundWorldAxis` restores bind pose at `0°` (`restPosition`, `restQuaternion`), conjugates each world rotation around the live anatomical joint `J_curr = bone.matrixWorld * jointLocal` (`W_next = T(J_curr) R T(-J_curr) W_curr`, decomposed cleanly into parent-local `position` + `quaternion`), computes `applyElbow` humerus vectors and `restForwardHook` from anatomical joint centers, and transforms `lowerarm02` pronation/supination twist and `wrist` flexion axes into posed anatomical forearm/hinge directions. Re-enabled direct anatomical `shoulder01` delta transforms and `elbow`/`hand` anti-tunneling capsules on offset rigs.
+- **Verified Before (`a909e9c`) -> After (Runtime Pivot Retargeting) Chromium Results (`anny_skinned_male.glb` + `TSH-WW-CREW-001_M.glb`, `2022` vertices):**
+  - `P0` (A-pose): Avatar `1.0x -> 1.0x`, Garment `0/2022` pen (`maxStretchRatio` `1.046 -> 1.1667`).
+  - `P2` (`45°`): Avatar `7.387x -> 3.708x`, Garment `0/2022 -> 0/2022` pen (`maxStretchRatio` `1.7425 -> 1.4721`).
+  - `P3` (`90°`): Avatar `12.603x -> 6.113x`, Garment `5/2022 (4.351 mm) -> 0/2022 (0 mm)` pen (`maxStretchRatio` `4.0618 -> 1.6244`, `meanStretchRatio` `1.0605 -> 1.0309`).
+  - `P6` (`60° elbows bent`): Avatar `36.43x -> 1.968x` (natural forward forearm/hand bend through cuffs), Garment `34/2022 (17.509 mm) -> 0/2022 (0 mm)` pen (`maxStretchRatio` `3.4555 -> 1.2281`, `meanStretchRatio` `0.9888 -> 1.003`).
+  - Collider vs Three.js GPU skinning parity (`maxColliderVsThreeSkinDiffMm`): `0.0001 mm` across `P0, P2, P3, P6`; `PROFILE_B_ATHLETIC_MALE.glb` unchanged at `0/2022` pen across all four poses (`P0` `1.4337`, `P2` `1.5526`, `P3` `1.7235`, `P6` `1.4209`).
+
 ---
 
 ## 11. Seller-to-Shopper Garment Binding, Fail-Closed Texture & Non-3D Fallback

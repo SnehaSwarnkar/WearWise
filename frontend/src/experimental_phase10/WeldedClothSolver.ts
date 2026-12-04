@@ -12,7 +12,7 @@
  */
 
 import * as THREE from 'three';
-import { AnatomicalCollider, PenetrationReport } from './AnatomicalCollider';
+import { AnatomicalCollider, computeSkinWeightedJointAnchors, PenetrationReport } from './AnatomicalCollider';
 import { ArticulationState, NEUTRAL_POSE } from './ArticulatedPoseLibrary';
 import { SIM_FABRICS, SimFabricProfile } from './FabricProfiles';
 
@@ -106,6 +106,13 @@ const _sharedAxisX = new THREE.Vector3(1, 0, 0);
 const _sharedAxisY = new THREE.Vector3(0, 1, 0);
 const _sharedAxisZ = new THREE.Vector3(0, 0, 1);
 
+export interface RigPivotData {
+  restPositions: Map<string, THREE.Vector3>;
+  jointLocals: Map<string, THREE.Vector3>;
+  forearmTwistAxisLocal: { L?: THREE.Vector3; R?: THREE.Vector3 };
+  wristFlexAxisLocal: { L?: THREE.Vector3; R?: THREE.Vector3 };
+}
+
 export interface PoseRigScratch {
   tmpParentQ: THREE.Quaternion;
   tmpInvParentQ: THREE.Quaternion;
@@ -116,6 +123,14 @@ export interface PoseRigScratch {
   tmpAxis: THREE.Vector3;
   tmpVecA: THREE.Vector3;
   tmpVecB: THREE.Vector3;
+  tmpVecC: THREE.Vector3;
+  tmpJointWorld: THREE.Vector3;
+  tmpOffset: THREE.Vector3;
+  tmpScale: THREE.Vector3;
+  tmpRotMat: THREE.Matrix4;
+  tmpWorldMat: THREE.Matrix4;
+  tmpParentInvMat: THREE.Matrix4;
+  tmpLocalMat: THREE.Matrix4;
 }
 
 export function createPoseRigScratch(): PoseRigScratch {
@@ -129,6 +144,75 @@ export function createPoseRigScratch(): PoseRigScratch {
     tmpAxis: new THREE.Vector3(),
     tmpVecA: new THREE.Vector3(),
     tmpVecB: new THREE.Vector3(),
+    tmpVecC: new THREE.Vector3(),
+    tmpJointWorld: new THREE.Vector3(),
+    tmpOffset: new THREE.Vector3(),
+    tmpScale: new THREE.Vector3(),
+    tmpRotMat: new THREE.Matrix4(),
+    tmpWorldMat: new THREE.Matrix4(),
+    tmpParentInvMat: new THREE.Matrix4(),
+    tmpLocalMat: new THREE.Matrix4(),
+  };
+}
+
+/**
+ * Extracts per-bone rest positions and skin-weighted local anatomical joint
+ * offsets so offset-pivot GLBs rotate around visible joints without mutating
+ * assets or bind poses on disk.
+ */
+export function buildRigPivotData(skMesh: THREE.SkinnedMesh, bones: Map<string, THREE.Bone>): RigPivotData {
+  const anchors = computeSkinWeightedJointAnchors(skMesh);
+  const restPositions = new Map<string, THREE.Vector3>();
+  const jointLocals = new Map<string, THREE.Vector3>();
+  const restWorldByName = new Map<string, THREE.Vector3>();
+  const forearmTwistAxisLocal: { L?: THREE.Vector3; R?: THREE.Vector3 } = {};
+  const wristFlexAxisLocal: { L?: THREE.Vector3; R?: THREE.Vector3 } = {};
+
+  for (const [name, bone] of bones.entries()) {
+    restPositions.set(name, bone.position.clone());
+    const bi = anchors.boneIndexMap.get(bone);
+    if (bi !== undefined && anchors.useSkinJointAnchor[bi] === 1) {
+      jointLocals.set(name, anchors.restJointLocal[bi].clone());
+      restWorldByName.set(name, anchors.restJointWorld[bi].clone());
+    } else {
+      const wp = new THREE.Vector3();
+      bone.getWorldPosition(wp);
+      restWorldByName.set(name, wp);
+    }
+  }
+
+  const wq = new THREE.Quaternion();
+  for (const s of ['L', 'R'] as const) {
+    const pLow = restWorldByName.get(`lowerarm01.${s}`);
+    const pWrist = restWorldByName.get(`wrist.${s}`);
+    if (!pLow || !pWrist) continue;
+    const faWorld = pWrist.clone().sub(pLow);
+    if (faWorld.lengthSq() <= 1e-8) continue;
+    faWorld.normalize();
+
+    const foreBone = bones.get(`lowerarm02.${s}`);
+    if (foreBone && jointLocals.has(`lowerarm02.${s}`)) {
+      foreBone.getWorldQuaternion(wq);
+      forearmTwistAxisLocal[s] = faWorld.clone().applyQuaternion(wq.invert()).normalize();
+    }
+    const wristBone = bones.get(`wrist.${s}`);
+    if (wristBone && jointLocals.has(`wrist.${s}`)) {
+      const hingeWorld = faWorld.clone().cross(_sharedAxisZ);
+      if (hingeWorld.lengthSq() > 1e-6) {
+        hingeWorld.normalize();
+      } else {
+        hingeWorld.copy(_sharedAxisX);
+      }
+      wristBone.getWorldQuaternion(wq);
+      wristFlexAxisLocal[s] = hingeWorld.applyQuaternion(wq.invert()).normalize();
+    }
+  }
+
+  return {
+    restPositions,
+    jointLocals,
+    forearmTwistAxisLocal,
+    wristFlexAxisLocal,
   };
 }
 
@@ -138,10 +222,13 @@ function rotateBoneAroundWorldAxis(
   axis: THREE.Vector3,
   angleDeg: number,
   accumulate: boolean,
-  scratch: PoseRigScratch
+  scratch: PoseRigScratch,
+  restPos?: THREE.Vector3,
+  jointLocal?: THREE.Vector3
 ): void {
   if (!bone || !restQ) return;
   if (!accumulate) {
+    if (restPos) bone.position.copy(restPos);
     bone.quaternion.copy(restQ);
   }
   if (Math.abs(angleDeg) < 1e-4) {
@@ -149,6 +236,29 @@ function rotateBoneAroundWorldAxis(
     return;
   }
   const rad = (angleDeg * Math.PI) / 180.0;
+  if (jointLocal) {
+    bone.updateMatrixWorld(true);
+    scratch.tmpJointWorld.copy(jointLocal).applyMatrix4(bone.matrixWorld);
+    scratch.tmpQ.setFromAxisAngle(axis, rad);
+    scratch.tmpRotMat.makeRotationFromQuaternion(scratch.tmpQ);
+    scratch.tmpOffset.copy(scratch.tmpJointWorld).applyQuaternion(scratch.tmpQ);
+    scratch.tmpRotMat.setPosition(
+      scratch.tmpJointWorld.x - scratch.tmpOffset.x,
+      scratch.tmpJointWorld.y - scratch.tmpOffset.y,
+      scratch.tmpJointWorld.z - scratch.tmpOffset.z
+    );
+    scratch.tmpWorldMat.multiplyMatrices(scratch.tmpRotMat, bone.matrixWorld);
+    if (bone.parent) {
+      bone.parent.updateMatrixWorld(true);
+      scratch.tmpParentInvMat.copy(bone.parent.matrixWorld).invert();
+      scratch.tmpLocalMat.multiplyMatrices(scratch.tmpParentInvMat, scratch.tmpWorldMat);
+    } else {
+      scratch.tmpLocalMat.copy(scratch.tmpWorldMat);
+    }
+    scratch.tmpLocalMat.decompose(bone.position, bone.quaternion, scratch.tmpScale);
+    bone.updateMatrixWorld(true);
+    return;
+  }
   if (bone.parent) {
     bone.parent.updateMatrixWorld(true);
     bone.parent.getWorldQuaternion(scratch.tmpParentQ);
@@ -160,19 +270,38 @@ function rotateBoneAroundWorldAxis(
   bone.updateMatrixWorld(true);
 }
 
+function readBoneJointWorldPos(
+  name: string,
+  bone: THREE.Bone,
+  rigPivot: RigPivotData | undefined,
+  out: THREE.Vector3
+): THREE.Vector3 {
+  const jl = rigPivot?.jointLocals.get(name);
+  if (jl) {
+    bone.updateMatrixWorld(true);
+    return out.copy(jl).applyMatrix4(bone.matrixWorld);
+  }
+  return bone.getWorldPosition(out);
+}
+
 /**
  * Shared upper-body articulation helper used identically by main-thread
  * visual skeletons and the XPBD cloth worker so limbs & garment never diverge.
  * Splits coronal elevation cleanly across clavicle -> shoulder01 -> upperarm01
- * without double-counting, and computes true anatomical elbow flexion axes.
+ * without double-counting, computes true anatomical elbow flexion axes, and
+ * retargets rotations around skin-weighted joint pivots on offset-pivot rigs.
  */
 export function applyArticulatedPoseToRig(
   bones: Map<string, THREE.Bone>,
   restQuats: Map<string, THREE.Quaternion>,
   restUpperWorldQuats: { L?: THREE.Quaternion; R?: THREE.Quaternion },
   pose: ArticulationState,
-  scratch: PoseRigScratch
+  scratch: PoseRigScratch,
+  rigPivot?: RigPivotData
 ): void {
+  const rp = (name: string) => rigPivot?.restPositions.get(name);
+  const jl = (name: string) => rigPivot?.jointLocals.get(name);
+
   const spineNames = ['spine04', 'spine03', 'spine02', 'spine01'];
   const fPer = pose.torsoForwardLean / spineNames.length;
   const lPer = -pose.torsoLateralLean / spineNames.length;
@@ -180,9 +309,11 @@ export function applyArticulatedPoseToRig(
   for (const sName of spineNames) {
     const b = bones.get(sName);
     const rq = restQuats.get(sName);
-    rotateBoneAroundWorldAxis(b, rq, _sharedAxisX, fPer, false, scratch);
-    rotateBoneAroundWorldAxis(b, rq, _sharedAxisZ, lPer, true, scratch);
-    rotateBoneAroundWorldAxis(b, rq, _sharedAxisY, tPer, true, scratch);
+    const sRp = rp(sName);
+    const sJl = jl(sName);
+    rotateBoneAroundWorldAxis(b, rq, _sharedAxisX, fPer, false, scratch, sRp, sJl);
+    rotateBoneAroundWorldAxis(b, rq, _sharedAxisZ, lPer, true, scratch, sRp, sJl);
+    rotateBoneAroundWorldAxis(b, rq, _sharedAxisY, tPer, true, scratch, sRp, sJl);
   }
 
   // Per-side clavicle lift: clamp to each arm's elevation so asymmetric raises don't shrug the idle side
@@ -191,8 +322,8 @@ export function applyArticulatedPoseToRig(
   const clavL = bilateralIdle ? clavReq : Math.min(pose.shoulderElevL, clavReq * Math.min(1, pose.shoulderElevL / 15));
   const clavR = bilateralIdle ? clavReq : Math.min(pose.shoulderElevR, clavReq * Math.min(1, pose.shoulderElevR / 15));
 
-  rotateBoneAroundWorldAxis(bones.get('clavicle.L'), restQuats.get('clavicle.L'), _sharedAxisZ, clavL, false, scratch);
-  rotateBoneAroundWorldAxis(bones.get('clavicle.R'), restQuats.get('clavicle.R'), _sharedAxisZ, -clavR, false, scratch);
+  rotateBoneAroundWorldAxis(bones.get('clavicle.L'), restQuats.get('clavicle.L'), _sharedAxisZ, clavL, false, scratch, rp('clavicle.L'), jl('clavicle.L'));
+  rotateBoneAroundWorldAxis(bones.get('clavicle.R'), restQuats.get('clavicle.R'), _sharedAxisZ, -clavR, false, scratch, rp('clavicle.R'), jl('clavicle.R'));
 
   // Split remaining glenohumeral elevation smoothly across deltoid (shoulder01) and humerus (upperarm01)
   // so clavicle + shoulder01 + upperarm01 sum cleanly to pose.shoulderElevL/R without deltoid pinching.
@@ -205,13 +336,13 @@ export function applyArticulatedPoseToRig(
   const humFwdL = pose.armForwardL - deltoidFwdL;
 
   if (bShL && rqShL) {
-    rotateBoneAroundWorldAxis(bShL, rqShL, _sharedAxisZ, deltoidElevL, false, scratch);
-    rotateBoneAroundWorldAxis(bShL, rqShL, _sharedAxisX, -deltoidFwdL, true, scratch);
+    rotateBoneAroundWorldAxis(bShL, rqShL, _sharedAxisZ, deltoidElevL, false, scratch, rp('shoulder01.L'), jl('shoulder01.L'));
+    rotateBoneAroundWorldAxis(bShL, rqShL, _sharedAxisX, -deltoidFwdL, true, scratch, rp('shoulder01.L'), jl('shoulder01.L'));
   }
   const bUpL = bones.get('upperarm01.L');
   const rqUpL = restQuats.get('upperarm01.L');
-  rotateBoneAroundWorldAxis(bUpL, rqUpL, _sharedAxisZ, humElevL, false, scratch);
-  rotateBoneAroundWorldAxis(bUpL, rqUpL, _sharedAxisX, -humFwdL, true, scratch);
+  rotateBoneAroundWorldAxis(bUpL, rqUpL, _sharedAxisZ, humElevL, false, scratch, rp('upperarm01.L'), jl('upperarm01.L'));
+  rotateBoneAroundWorldAxis(bUpL, rqUpL, _sharedAxisX, -humFwdL, true, scratch, rp('upperarm01.L'), jl('upperarm01.L'));
 
   const bShR = bones.get('shoulder01.R');
   const rqShR = restQuats.get('shoulder01.R');
@@ -222,13 +353,13 @@ export function applyArticulatedPoseToRig(
   const humFwdR = pose.armForwardR - deltoidFwdR;
 
   if (bShR && rqShR) {
-    rotateBoneAroundWorldAxis(bShR, rqShR, _sharedAxisZ, -deltoidElevR, false, scratch);
-    rotateBoneAroundWorldAxis(bShR, rqShR, _sharedAxisX, -deltoidFwdR, true, scratch);
+    rotateBoneAroundWorldAxis(bShR, rqShR, _sharedAxisZ, -deltoidElevR, false, scratch, rp('shoulder01.R'), jl('shoulder01.R'));
+    rotateBoneAroundWorldAxis(bShR, rqShR, _sharedAxisX, -deltoidFwdR, true, scratch, rp('shoulder01.R'), jl('shoulder01.R'));
   }
   const bUpR = bones.get('upperarm01.R');
   const rqUpR = restQuats.get('upperarm01.R');
-  rotateBoneAroundWorldAxis(bUpR, rqUpR, _sharedAxisZ, -humElevR, false, scratch);
-  rotateBoneAroundWorldAxis(bUpR, rqUpR, _sharedAxisX, -humFwdR, true, scratch);
+  rotateBoneAroundWorldAxis(bUpR, rqUpR, _sharedAxisZ, -humElevR, false, scratch, rp('upperarm01.R'), jl('upperarm01.R'));
+  rotateBoneAroundWorldAxis(bUpR, rqUpR, _sharedAxisX, -humFwdR, true, scratch, rp('upperarm01.R'), jl('upperarm01.R'));
 
   // Rotate forearm along true anatomical elbow hinge axis (humerus x anterior +Z),
   // with gentle extension assist on high-elevation Anny A-pose arms (whose rest elbow has ~43° forward bend).
@@ -239,15 +370,22 @@ export function applyArticulatedPoseToRig(
     elbowFlex: number,
     shoulderElev: number
   ) => {
-    const bLow = bones.get(`lowerarm01.${sideKey}`);
-    const rqLow = restQuats.get(`lowerarm01.${sideKey}`);
+    const lowName = `lowerarm01.${sideKey}`;
+    const bLow = bones.get(lowName);
+    const rqLow = restQuats.get(lowName);
     if (!bLow || !rqLow) return;
+    const lowRp = rp(lowName);
+    const lowJl = jl(lowName);
+    if (lowRp) bLow.position.copy(lowRp);
+    bLow.quaternion.copy(rqLow);
+    bLow.updateMatrixWorld(true);
 
-    const bWrist = bones.get(`wrist.${sideKey}`);
+    const wristName = `wrist.${sideKey}`;
+    const bWrist = bones.get(wristName);
     let restForwardHook = false;
     if (bUp && bLow && bWrist) {
-      bUp.getWorldPosition(scratch.tmpVecA);
-      bLow.getWorldPosition(scratch.tmpVecB);
+      readBoneJointWorldPos(`upperarm01.${sideKey}`, bUp, rigPivot, scratch.tmpVecA);
+      readBoneJointWorldPos(lowName, bLow, rigPivot, scratch.tmpVecB);
       scratch.tmpVecB.sub(scratch.tmpVecA);
       if (scratch.tmpVecB.lengthSq() > 1e-6) {
         scratch.tmpVecB.normalize();
@@ -259,8 +397,8 @@ export function applyArticulatedPoseToRig(
           scratch.tmpAxis.copy(_sharedAxisX);
         }
         // Detect pre-bent Anny forearm in rest (+Z component along lowerarm->wrist)
-        bLow.getWorldPosition(scratch.tmpVecA);
-        bWrist.getWorldPosition(scratch.tmpVecB);
+        readBoneJointWorldPos(lowName, bLow, rigPivot, scratch.tmpVecA);
+        readBoneJointWorldPos(wristName, bWrist, rigPivot, scratch.tmpVecB);
         if (scratch.tmpVecB.z - scratch.tmpVecA.z > 0.06) {
           restForwardHook = true;
         }
@@ -279,35 +417,53 @@ export function applyArticulatedPoseToRig(
     const extAssist = restForwardHook && elbowFlex === 0 && shoulderElev > 5 ? -Math.min(18, shoulderElev * 0.22) : 0;
     const totalFlex = elbowFlex + extAssist;
     const sign = bUp && bWrist ? 1 : -1;
-    rotateBoneAroundWorldAxis(bLow, rqLow, scratch.tmpAxis, sign * totalFlex, false, scratch);
+    rotateBoneAroundWorldAxis(bLow, rqLow, scratch.tmpAxis, sign * totalFlex, false, scratch, lowRp, lowJl);
   };
 
   applyElbow('L', bUpL, restUpperWorldQuats.L, pose.elbowFlexL, pose.shoulderElevL);
   applyElbow('R', bUpR, restUpperWorldQuats.R, pose.elbowFlexR, pose.shoulderElevR);
 
-  const foreL = bones.get('lowerarm02.L');
-  const restForeL = restQuats.get('lowerarm02.L');
-  if (foreL && restForeL) {
-    foreL.quaternion.copy(restForeL).multiply(scratch.tmpQ.setFromAxisAngle(_sharedAxisY, (pose.forearmTwist * Math.PI) / 180));
-    foreL.updateMatrixWorld(true);
-  }
-  const foreR = bones.get('lowerarm02.R');
-  const restForeR = restQuats.get('lowerarm02.R');
-  if (foreR && restForeR) {
-    foreR.quaternion.copy(restForeR).multiply(scratch.tmpQ.setFromAxisAngle(_sharedAxisY, (-pose.forearmTwist * Math.PI) / 180));
-    foreR.updateMatrixWorld(true);
-  }
-  const wristL = bones.get('wrist.L');
-  const restWristL = restQuats.get('wrist.L');
-  if (wristL && restWristL) {
-    wristL.quaternion.copy(restWristL).multiply(scratch.tmpQ.setFromAxisAngle(_sharedAxisX, (pose.wristFlex * Math.PI) / 180));
-    wristL.updateMatrixWorld(true);
-  }
-  const wristR = bones.get('wrist.R');
-  const restWristR = restQuats.get('wrist.R');
-  if (wristR && restWristR) {
-    wristR.quaternion.copy(restWristR).multiply(scratch.tmpQ.setFromAxisAngle(_sharedAxisX, (pose.wristFlex * Math.PI) / 180));
-    wristR.updateMatrixWorld(true);
+  for (const s of ['L', 'R'] as const) {
+    const foreName = `lowerarm02.${s}`;
+    const fore = bones.get(foreName);
+    const restFore = restQuats.get(foreName);
+    if (fore && restFore) {
+      const twistDeg = s === 'L' ? pose.forearmTwist : -pose.forearmTwist;
+      const foreJl = jl(foreName);
+      const twistAxisLocal = rigPivot?.forearmTwistAxisLocal[s];
+      if (foreJl && twistAxisLocal) {
+        const foreRp = rp(foreName);
+        if (foreRp) fore.position.copy(foreRp);
+        fore.quaternion.copy(restFore);
+        fore.updateMatrixWorld(true);
+        fore.getWorldQuaternion(scratch.tmpUpperCurrQ);
+        scratch.tmpAxis.copy(twistAxisLocal).applyQuaternion(scratch.tmpUpperCurrQ).normalize();
+        rotateBoneAroundWorldAxis(fore, restFore, scratch.tmpAxis, twistDeg, false, scratch, foreRp, foreJl);
+      } else {
+        fore.quaternion.copy(restFore).multiply(scratch.tmpQ.setFromAxisAngle(_sharedAxisY, (twistDeg * Math.PI) / 180));
+        fore.updateMatrixWorld(true);
+      }
+    }
+
+    const wristName = `wrist.${s}`;
+    const wrist = bones.get(wristName);
+    const restWrist = restQuats.get(wristName);
+    if (wrist && restWrist) {
+      const wristJl = jl(wristName);
+      const flexAxisLocal = rigPivot?.wristFlexAxisLocal[s];
+      if (wristJl && flexAxisLocal) {
+        const wristRp = rp(wristName);
+        if (wristRp) wrist.position.copy(wristRp);
+        wrist.quaternion.copy(restWrist);
+        wrist.updateMatrixWorld(true);
+        wrist.getWorldQuaternion(scratch.tmpUpperCurrQ);
+        scratch.tmpAxis.copy(flexAxisLocal).applyQuaternion(scratch.tmpUpperCurrQ).normalize();
+        rotateBoneAroundWorldAxis(wrist, restWrist, scratch.tmpAxis, pose.wristFlex, false, scratch, wristRp, wristJl);
+      } else {
+        wrist.quaternion.copy(restWrist).multiply(scratch.tmpQ.setFromAxisAngle(_sharedAxisX, (pose.wristFlex * Math.PI) / 180));
+        wrist.updateMatrixWorld(true);
+      }
+    }
   }
 }
 
@@ -319,6 +475,7 @@ export class WeldedClothSolver {
   private bones = new Map<string, THREE.Bone>();
   private restQuats = new Map<string, THREE.Quaternion>();
   private restUpperWorldQuats: { L?: THREE.Quaternion; R?: THREE.Quaternion } = {};
+  private rigPivot: RigPivotData | null = null;
   private poseScratch: PoseRigScratch = createPoseRigScratch();
 
   // Reference world-matrix inverses for delta-transform garment following
@@ -434,6 +591,7 @@ export class WeldedClothSolver {
     this.skeleton = null;
     this.bones.clear();
     this.restQuats.clear();
+    this.rigPivot = null;
     this.avatarVertCount = 0;
     let boneCount = 0;
     let hasSkinnedMesh = false;
@@ -513,6 +671,7 @@ export class WeldedClothSolver {
         this.restUpperWorldQuats.R = wq;
       }
 
+      this.rigPivot = buildRigPivotData(mainSkMesh, this.bones);
       this.collider.bind(mainSkMesh);
     }
 
@@ -999,7 +1158,14 @@ export class WeldedClothSolver {
   }
 
   private applyPoseToSkeleton(pose: ArticulationState): void {
-    applyArticulatedPoseToRig(this.bones, this.restQuats, this.restUpperWorldQuats, pose, this.poseScratch);
+    applyArticulatedPoseToRig(
+      this.bones,
+      this.restQuats,
+      this.restUpperWorldQuats,
+      pose,
+      this.poseScratch,
+      this.rigPivot ?? undefined
+    );
   }
 
   private updateDeltaTransforms(): void {
@@ -1028,18 +1194,14 @@ export class WeldedClothSolver {
       this.deltaArmR.identity();
     }
     const bShL = this.bones.get('shoulder01.L');
-    if (bShL && this.hasShoulderLRest && !this.collider.isOffsetRig()) {
+    if (bShL && this.hasShoulderLRest) {
       this.deltaShoulderL.multiplyMatrices(bShL.matrixWorld, this.restShoulderLInv);
-    } else if (this.collider.isOffsetRig()) {
-      this.deltaShoulderL.copy(this.deltaTorsoUpper);
     } else {
       this.deltaShoulderL.copy(this.deltaArmL);
     }
     const bShR = this.bones.get('shoulder01.R');
-    if (bShR && this.hasShoulderRRest && !this.collider.isOffsetRig()) {
+    if (bShR && this.hasShoulderRRest) {
       this.deltaShoulderR.multiplyMatrices(bShR.matrixWorld, this.restShoulderRInv);
-    } else if (this.collider.isOffsetRig()) {
-      this.deltaShoulderR.copy(this.deltaTorsoUpper);
     } else {
       this.deltaShoulderR.copy(this.deltaArmR);
     }

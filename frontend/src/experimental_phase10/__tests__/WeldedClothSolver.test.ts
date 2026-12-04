@@ -332,6 +332,8 @@ describe('WeldedClothSolver (Phase 10.4-10.7)', () => {
       const x = posAttr.getX(i);
       if (y > 1.32 && Math.abs(x) < 0.10) {
         skinIdx[i * 4] = 2; // neck01
+      } else if (x > 0.14 && y < 1.20) {
+        skinIdx[i * 4] = 4; // lowerarm01.L
       } else if (x > 0.12) {
         skinIdx[i * 4] = 3; // upperarm01.L
       } else if (x < -0.12) {
@@ -374,5 +376,21 @@ describe('WeldedClothSolver (Phase 10.4-10.7)', () => {
     expect((solver as any).collider.getJointWorldPosByName('neck01', resolvedNeck)).toBe(true);
     expect(resolvedNeck.z).toBeGreaterThan(-0.20);
     expect((solver as any).collider.getCapsuleCount()).toBeGreaterThan(0);
+
+    // P3 (90°): runtime pivot retargeting rotates upperarm01 around its anatomical shoulder center rather than z=-0.95
+    const restArmWorld = new THREE.Vector3();
+    (solver as any).collider.getJointWorldPosByName('upperarm01.L', restArmWorld);
+    solver.setTargetPose(ARTICULATED_POSES.find((p) => p.id === 'P3')!.state);
+    solver.snapToTargetPose();
+    const posedElbowWorld = new THREE.Vector3();
+    (solver as any).collider.getJointWorldPosByName('lowerarm01.L', posedElbowWorld);
+    expect(posedElbowWorld.z).toBeGreaterThan(-0.25);
+    expect(posedElbowWorld.y).toBeGreaterThan(restArmWorld.y - 0.15);
+
+    // Resetting to P0 restores exact bind pose bone position without mutating the GLB/rest frame
+    solver.reset();
+    expect(upL.position.x).toBeCloseTo(0.02, 5);
+    expect(upL.position.z).toBeCloseTo(0.03, 5);
+    expect(loL.position.z).toBeCloseTo(0.10, 5);
   });
 });

@@ -35,6 +35,139 @@ export interface CollisionStepStats {
 const TABLE_SIZE = 16384; // Power of 2 for fast bitmasking with low collision
 const CELL_SIZE = 0.055; // 5.5 cm spatial hash cell
 
+export interface SkinJointAnchors {
+  restBoneWorldInv: THREE.Matrix4[];
+  restJointWorld: THREE.Vector3[];
+  restJointLocal: THREE.Vector3[];
+  useSkinJointAnchor: Uint8Array;
+  boneIndexMap: Map<THREE.Bone, number>;
+}
+
+const JOINT_SEAM_SPEC: Record<string, string[]> = {
+  neck01: ['spine01'],
+  'upperarm01.L': ['shoulder01.L', 'clavicle.L', 'spine01', 'spine02'],
+  'upperarm01.R': ['shoulder01.R', 'clavicle.R', 'spine01', 'spine02'],
+  'lowerarm01.L': ['upperarm02.L', 'upperarm01.L'],
+  'lowerarm01.R': ['upperarm02.R', 'upperarm01.R'],
+  'wrist.L': ['lowerarm02.L', 'lowerarm01.L'],
+  'wrist.R': ['lowerarm02.R', 'lowerarm01.R'],
+};
+
+/**
+ * Computes skin-weighted anatomical joint seam centers (and local offsets in
+ * each bone's frame) for any SkinnedMesh at bind pose. Used by both
+ * AnatomicalCollider and runtime bone-pivot retargeting so offset-pivot GLBs
+ * rotate around visible joints without modifying assets on disk.
+ */
+export function computeSkinWeightedJointAnchors(skMesh: THREE.SkinnedMesh): SkinJointAnchors {
+  skMesh.updateMatrixWorld(true);
+  const skel = skMesh.skeleton;
+  const bones = skel.bones;
+  const nBones = bones.length;
+  const boneIndexMap = new Map<THREE.Bone, number>();
+  const restBoneWorldInv: THREE.Matrix4[] = new Array(nBones);
+  const restJointWorld: THREE.Vector3[] = new Array(nBones);
+  const restJointLocal: THREE.Vector3[] = new Array(nBones);
+  const useSkinJointAnchor = new Uint8Array(nBones);
+
+  const sums = Array.from({ length: nBones }, () => [0, 0, 0, 0]);
+  const pos = skMesh.geometry.attributes.position;
+  const jnt = skMesh.geometry.attributes.skinIndex;
+  const wgt = skMesh.geometry.attributes.skinWeight;
+  const vW = new THREE.Vector3();
+
+  const boneIdxByName = new Map<string, number>();
+  for (let bi = 0; bi < nBones; bi++) {
+    boneIdxByName.set(bones[bi].name, bi);
+  }
+
+  const seamSums = new Map<number, [number, number, number, number]>();
+  const seamLookup = new Map<number, Set<number>>();
+  for (let bi = 0; bi < nBones; bi++) {
+    const bone = bones[bi];
+    const specNames = JOINT_SEAM_SPEC[bone.name];
+    const pSet = new Set<number>();
+    if (specNames) {
+      for (const pn of specNames) {
+        const pi = boneIdxByName.get(pn) ?? boneIdxByName.get(pn.replace(/\./g, ''));
+        if (pi !== undefined) pSet.add(pi);
+      }
+    } else if (bone.parent && (bone.parent as THREE.Bone).isBone) {
+      const pi = boneIdxByName.get(bone.parent.name);
+      if (pi !== undefined) pSet.add(pi);
+    }
+    if (pSet.size > 0) {
+      seamLookup.set(bi, pSet);
+      seamSums.set(bi, [0, 0, 0, 0]);
+    }
+  }
+
+  if (pos && jnt && wgt) {
+    for (let i = 0; i < pos.count; i++) {
+      vW.fromBufferAttribute(pos, i).applyMatrix4(skMesh.matrixWorld);
+      const jBase = i * 4;
+      for (let k = 0; k < 4; k++) {
+        const w = wgt.array[jBase + k];
+        if (w <= 0.05) continue;
+        const bi = jnt.array[jBase + k];
+        if (bi >= 0 && bi < nBones) {
+          sums[bi][0] += vW.x * w;
+          sums[bi][1] += vW.y * w;
+          sums[bi][2] += vW.z * w;
+          sums[bi][3] += w;
+        }
+      }
+      if (seamLookup.size > 0) {
+        for (const [bi, pSet] of seamLookup.entries()) {
+          let wb = 0;
+          let wp = 0;
+          for (let k = 0; k < 4; k++) {
+            const j = jnt.array[jBase + k];
+            const w = wgt.array[jBase + k];
+            if (j === bi) wb += w;
+            else if (pSet.has(j)) wp += w;
+          }
+          const wt = Math.min(wb, wp);
+          if (wt > 0.05) {
+            const s = seamSums.get(bi)!;
+            s[0] += vW.x * wt;
+            s[1] += vW.y * wt;
+            s[2] += vW.z * wt;
+            s[3] += wt;
+          }
+        }
+      }
+    }
+  }
+
+  const originW = new THREE.Vector3();
+  for (let bi = 0; bi < nBones; bi++) {
+    const bone = bones[bi];
+    boneIndexMap.set(bone, bi);
+    bone.getWorldPosition(originW);
+    restBoneWorldInv[bi] = bone.matrixWorld.clone().invert();
+    const ss = seamSums.get(bi);
+    const [sx, sy, sz, sw] = ss && ss[3] > 0 ? ss : sums[bi];
+    if (sw > 0) {
+      const anchor = new THREE.Vector3(sx / sw, sy / sw, sz / sw);
+      restJointWorld[bi] = anchor;
+      useSkinJointAnchor[bi] = originW.distanceTo(anchor) > 0.14 ? 1 : 0;
+    } else {
+      restJointWorld[bi] = originW.clone();
+      useSkinJointAnchor[bi] = 0;
+    }
+    restJointLocal[bi] = restJointWorld[bi].clone().applyMatrix4(restBoneWorldInv[bi]);
+  }
+
+  return {
+    restBoneWorldInv,
+    restJointWorld,
+    restJointLocal,
+    useSkinJointAnchor,
+    boneIndexMap,
+  };
+}
+
 export class AnatomicalCollider {
   private skeleton: THREE.Skeleton | null = null;
   private skinnedMesh: THREE.SkinnedMesh | null = null;
@@ -214,111 +347,11 @@ export class AnatomicalCollider {
   }
 
   private initBoneJointAnchors(skMesh: THREE.SkinnedMesh): void {
-    const skel = this.skeleton;
-    if (!skel) return;
-    const bones = skel.bones;
-    const nBones = bones.length;
-    this.boneIndexMap.clear();
-    this.restBoneWorldInv = new Array(nBones);
-    this.restJointWorld = new Array(nBones);
-    this.useSkinJointAnchor = new Uint8Array(nBones);
-
-    const sums = Array.from({ length: nBones }, () => [0, 0, 0, 0]);
-    const pos = skMesh.geometry.attributes.position;
-    const jnt = skMesh.geometry.attributes.skinIndex;
-    const wgt = skMesh.geometry.attributes.skinWeight;
-    const vW = new THREE.Vector3();
-
-    const boneIdxByName = new Map<string, number>();
-    for (let bi = 0; bi < nBones; bi++) {
-      boneIdxByName.set(bones[bi].name, bi);
-    }
-
-    // Joint-seam pairs [boneName, parentBones[]] identify true anatomical articulation centers
-    // (collar base, glenohumeral socket, elbow hinge, wrist) rather than mid-segment centroids.
-    const seamSpec: Record<string, string[]> = {
-      neck01: ['spine01'],
-      'upperarm01.L': ['shoulder01.L', 'clavicle.L', 'spine01', 'spine02'],
-      'upperarm01.R': ['shoulder01.R', 'clavicle.R', 'spine01', 'spine02'],
-      'lowerarm01.L': ['upperarm02.L', 'upperarm01.L'],
-      'lowerarm01.R': ['upperarm02.R', 'upperarm01.R'],
-      'wrist.L': ['lowerarm02.L', 'lowerarm01.L'],
-      'wrist.R': ['lowerarm02.R', 'lowerarm01.R'],
-    };
-    const seamSums = new Map<number, [number, number, number, number]>();
-    const seamLookup = new Map<number, Set<number>>();
-    for (const [bName, pNames] of Object.entries(seamSpec)) {
-      const cleanB = bName.replace(/\./g, '');
-      const bi = boneIdxByName.get(bName) ?? boneIdxByName.get(cleanB);
-      if (bi === undefined) continue;
-      const pSet = new Set<number>();
-      for (const pn of pNames) {
-        const pi = boneIdxByName.get(pn) ?? boneIdxByName.get(pn.replace(/\./g, ''));
-        if (pi !== undefined) pSet.add(pi);
-      }
-      if (pSet.size > 0) {
-        seamLookup.set(bi, pSet);
-        seamSums.set(bi, [0, 0, 0, 0]);
-      }
-    }
-
-    if (pos && jnt && wgt) {
-      for (let i = 0; i < pos.count; i++) {
-        vW.fromBufferAttribute(pos, i).applyMatrix4(skMesh.matrixWorld);
-        const jBase = i * 4;
-        for (let k = 0; k < 4; k++) {
-          const w = wgt.array[jBase + k];
-          if (w <= 0.05) continue;
-          const bi = jnt.array[jBase + k];
-          if (bi >= 0 && bi < nBones) {
-            sums[bi][0] += vW.x * w;
-            sums[bi][1] += vW.y * w;
-            sums[bi][2] += vW.z * w;
-            sums[bi][3] += w;
-          }
-        }
-        if (seamLookup.size > 0) {
-          for (const [bi, pSet] of seamLookup.entries()) {
-            let wb = 0;
-            let wp = 0;
-            for (let k = 0; k < 4; k++) {
-              const j = jnt.array[jBase + k];
-              const w = wgt.array[jBase + k];
-              if (j === bi) wb += w;
-              else if (pSet.has(j)) wp += w;
-            }
-            const wt = Math.min(wb, wp);
-            if (wt > 0.05) {
-              const s = seamSums.get(bi)!;
-              s[0] += vW.x * wt;
-              s[1] += vW.y * wt;
-              s[2] += vW.z * wt;
-              s[3] += wt;
-            }
-          }
-        }
-      }
-    }
-
-    const originW = new THREE.Vector3();
-    for (let bi = 0; bi < nBones; bi++) {
-      const bone = bones[bi];
-      this.boneIndexMap.set(bone, bi);
-      bone.getWorldPosition(originW);
-      this.restBoneWorldInv[bi] = bone.matrixWorld.clone().invert();
-      const ss = seamSums.get(bi);
-      const [sx, sy, sz, sw] = ss && ss[3] > 0 ? ss : sums[bi];
-      if (sw > 0) {
-        const anchor = new THREE.Vector3(sx / sw, sy / sw, sz / sw);
-        this.restJointWorld[bi] = anchor;
-        // When a GLB rig exports bone pivot origins far outside the skin mesh (e.g. ~0.85 m offset on static Anny GLBs),
-        // track the skin-weighted anatomical landmark via LBS delta transform instead of the displaced bone origin.
-        this.useSkinJointAnchor[bi] = originW.distanceTo(anchor) > 0.14 ? 1 : 0;
-      } else {
-        this.restJointWorld[bi] = originW.clone();
-        this.useSkinJointAnchor[bi] = 0;
-      }
-    }
+    const anchors = computeSkinWeightedJointAnchors(skMesh);
+    this.boneIndexMap = anchors.boneIndexMap;
+    this.restBoneWorldInv = anchors.restBoneWorldInv;
+    this.restJointWorld = anchors.restJointWorld;
+    this.useSkinJointAnchor = anchors.useSkinJointAnchor;
   }
 
   /**
@@ -554,19 +587,12 @@ export class AnatomicalCollider {
     const pushJointCap = (
       name: string,
       bUpper: THREE.Bone | null,
-      bUpIdx: number,
-      restElbow: THREE.Vector3,
       bLower: THREE.Bone | null,
       bWrist: THREE.Bone | null
     ) => {
       if (!bLower) return;
       const pLo = new THREE.Vector3();
-      if (this.isOffsetArmRig && bUpper && bUpIdx >= 0) {
-        this.tmpJointMat.multiplyMatrices(bUpper.matrixWorld, this.restBoneWorldInv[bUpIdx]);
-        pLo.copy(restElbow).applyMatrix4(this.tmpJointMat);
-      } else {
-        this.getJointWorldPos(bLower, pLo);
-      }
+      this.getJointWorldPos(bLower, pLo);
       const pA = pLo.clone();
       const pB = pLo.clone();
       if (bUpper) {
@@ -575,7 +601,7 @@ export class AnatomicalCollider {
         const dUp = pUp.sub(pLo);
         if (dUp.lengthSq() > 1e-6) pA.addScaledVector(dUp.normalize(), 0.018 * heightScale);
       }
-      if (bWrist && !this.isOffsetArmRig) {
+      if (bWrist) {
         const pWr = new THREE.Vector3();
         this.getJointWorldPos(bWrist, pWr);
         const dWr = pWr.sub(pLo);
@@ -591,8 +617,8 @@ export class AnatomicalCollider {
       }
       cols.push({ name, a: pA, b: pB, radius: 0.044 * widthScale });
     };
-    pushJointCap('elbow_L', this.bUpperL, this.bUpperLIdx, this.restElbowAnchorL, this.bLowerL, this.bWristL);
-    pushJointCap('elbow_R', this.bUpperR, this.bUpperRIdx, this.restElbowAnchorR, this.bLowerR, this.bWristR);
+    pushJointCap('elbow_L', this.bUpperL, this.bLowerL, this.bWristL);
+    pushJointCap('elbow_R', this.bUpperR, this.bLowerR, this.bWristR);
 
     this.capsules = cols;
   }
