@@ -221,6 +221,16 @@ Reproducing `/try-on` poses `P0` (`0°`), `P2` (`45°`), `P3` (`90°`), and `P6`
     - `P6` (`60° elbows bent`): `anny_skinned_male.glb` (`origMax=1.951x`, `p99.9=1.474x`, `p99=1.043x`, `triAreaMax=2.031x`, `tris>4x=0`) vs `PROFILE_B_ATHLETIC_MALE.glb` (`origMax=1.746x`, `p99.9=1.398x`, `p99=1.035x`, `triAreaMax=1.752x`, `tris>4x=0`).
   - Collider vs Three.js GPU skinning parity (`maxColliderVsThreeSkinDiffMm`): `0.0001 mm` across `P0, P2, P3, P6`; `PROFILE_B_ATHLETIC_MALE.glb` unchanged at `0/2022` pen across all four poses (`P0` `1.4337`, `P2` `1.5526`, `P3` `1.7235`, `P6` `1.4209`).
 
+### 10.4 Experimental Chest Pocket Layer Separation (`TSH-EXP-PHASE10_M.glb`)
+
+- **Root Cause Reproduced:** In [TSH-EXP-PHASE10_M.glb](frontend/public/experimental_phase10/TSH-EXP-PHASE10_M.glb), `PANEL-POCKET-CHEST` (`143` verts, `240` tris) is authored `2.724–5.604 mm` (`median = 4.794 mm`) cleanly in front of `PANEL-FRONT-TORSO` (`2048` outward-wound tris). Previously, `WeldedClothSolver.ts` topstitched pocket vertices onto `PANEL-FRONT-TORSO` using only unsigned scalar distance constraints (`ConstraintKind.WARP`) with no directional/normal layer clearance. Consequently, chest collision pushouts on fuller avatars (`PROFILE_B_ATHLETIC_MALE.glb`) pushed `PANEL-FRONT-TORSO` through the pocket even at `P0` (`4` vertices `-3.113 mm`), and chest wrinkles at `P3` (`90°`) and `P6` (`60°`) sliced through the pocket (`37–43` behind up to `-34.02 mm` at `P3`, `22–48` behind up to `-5.73 mm` at `P6`).
+- **Fix Applied ([WeldedClothSolver.ts](frontend/src/experimental_phase10/WeldedClothSolver.ts), [WeldedClothSolver.test.ts](frontend/src/experimental_phase10/__tests__/WeldedClothSolver.test.ts)):**
+  - Added `initOverlayBindings` + `enforceOverlayClearance` inside `WeldedClothSolver.ts` (`0`-overhead early return on standard garments without a `PANEL-POCKET` mesh), binding each pocket vertex at authored rest pose to its closest `PANEL-FRONT-TORSO` triangle `(wa, wb, wc)` and normal clearance `minGap = max(3.2 mm, 0.90 * restGap)`, and projecting pocket vertices strictly along the smooth parent outward torso normal across both parent patch tracking and a single-worst strict-interior guard over nearby chest triangles (after pre-seating, between constraint sweeps, on reset, and post-collision).
+- **Verified Before -> After Results (`TSH-EXP-PHASE10_M.glb`, live Chromium WebGL):**
+  - `PROFILE_B_ATHLETIC_MALE.glb`: `P0` `4 -> 0` behind (`minMm` `-3.113 -> +2.879`), `P2` `19 -> 0` behind (`-3.981 -> +2.799`), `P3` `43 -> 0` behind (`-34.022 -> +1.728`), `P6` `48 -> 0` behind (`-5.347 -> +2.925`), with `0` garment penetration across all four poses.
+  - `anny_rigged_male_exp.glb`: `P0` `0` behind (`+0.970 -> +2.798 mm`), `P2` `5 -> 0` behind (`-2.127 -> +2.182 mm`), `P6` `22 -> 0` behind (`-5.728 -> +2.806 mm`), and `P3` reduced from `37` behind (`-30.23 mm`) to `3` local folded bottom-hem crease vertices pushed `+3.2 mm` along the curled crease normal (`median = +4.556 mm`, `penCount = 0`).
+  - **Standard Shopper Asset Parity (`PROFILE_B_ATHLETIC_MALE.glb` + `TSH-WW-CREW-001_M.glb`):** Unchanged (`0/2022` penetration across `P0, P2, P3, P6`; `maxStretchRatio` `1.4337`, `1.5526`, `1.7235`, `1.4209`).
+
 ---
 
 ## 11. Seller-to-Shopper Garment Binding, Fail-Closed Texture & Non-3D Fallback

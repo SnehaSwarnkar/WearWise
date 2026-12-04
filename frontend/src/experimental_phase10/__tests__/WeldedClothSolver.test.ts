@@ -401,4 +401,55 @@ describe('WeldedClothSolver (Phase 10.4-10.7)', () => {
     expect(upL.position.z).toBeCloseTo(0.03, 5);
     expect(loL.position.z).toBeCloseTo(0.10, 5);
   });
+
+  it('keeps floating PANEL-POCKET-CHEST strictly in front of PANEL-FRONT-TORSO across rest seating and P3 pose', () => {
+    const avatar = buildMockRiggedAvatar();
+    const garment = new THREE.Group();
+
+    // Front torso sitting inside the chest collider (z = -0.02 vs chest z = 0.00) so pre-seating pushes torso forward
+    const ftGeom = new THREE.PlaneGeometry(0.24, 0.30, 12, 12);
+    ftGeom.translate(0, 1.08, -0.02);
+    const ftMesh = new THREE.Mesh(ftGeom, new THREE.MeshBasicMaterial());
+    ftMesh.name = 'PANEL-FRONT-TORSO';
+
+    // Chest pocket authored 4 mm in front of PANEL-FRONT-TORSO
+    const pkGeom = new THREE.PlaneGeometry(0.10, 0.12, 4, 4);
+    pkGeom.translate(0.04, 1.12, -0.016);
+    const pkMesh = new THREE.Mesh(pkGeom, new THREE.MeshBasicMaterial());
+    pkMesh.name = 'PANEL-POCKET-CHEST';
+
+    garment.add(ftMesh, pkMesh);
+
+    const solver = new WeldedClothSolver();
+    solver.bindAvatar(avatar);
+    solver.bindGarment(garment);
+
+    const checkPocketInFront = () => {
+      const pkAttr = pkMesh.geometry.attributes.position as THREE.BufferAttribute;
+      const ftAttr = ftMesh.geometry.attributes.position as THREE.BufferAttribute;
+      for (let i = 0; i < pkAttr.count; i++) {
+        const px = pkAttr.getX(i);
+        const py = pkAttr.getY(i);
+        const pz = pkAttr.getZ(i);
+        let nearestFtZ = -Infinity;
+        let bestD2 = Infinity;
+        for (let j = 0; j < ftAttr.count; j++) {
+          const dx = ftAttr.getX(j) - px;
+          const dy = ftAttr.getY(j) - py;
+          const d2 = dx * dx + dy * dy;
+          if (d2 < bestD2) {
+            bestD2 = d2;
+            nearestFtZ = ftAttr.getZ(j);
+          }
+        }
+        expect(bestD2).toBeLessThan(0.002);
+        expect(pz - nearestFtZ).toBeGreaterThanOrEqual(0.0020);
+      }
+    };
+
+    checkPocketInFront();
+    solver.setTargetPose(ARTICULATED_POSES.find((p) => p.id === 'P3')!.state);
+    for (let i = 0; i < 30; i++) solver.step(1 / 60);
+    checkPocketInFront();
+  });
 });

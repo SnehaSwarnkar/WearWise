@@ -520,6 +520,21 @@ export class WeldedClothSolver {
   private sleeveSide!: Int8Array; // +1 = left (+X), -1 = right (-X), 0 = torso/collar/hem
   private sleeveBlend!: Float32Array;
   private sleeveArmRatio!: Float32Array; // 0 = shoulder01 cushion, 1 = upperarm01 cuff
+  private overlayBindings: {
+    pIdx: number;
+    ta: number;
+    tb: number;
+    tc: number;
+    wa: number;
+    wb: number;
+    wc: number;
+    minGap: number;
+    restGap: number;
+    normalSign: number;
+  }[] = [];
+  private overlayCandTris = new Int32Array(0);
+  private overlayCandSigns = new Int8Array(0);
+  private overlayVertexSet = new Set<number>();
 
   // Flat typed-array constraint storage for zero-GC XPBD
   private conCount = 0;
@@ -681,6 +696,10 @@ export class WeldedClothSolver {
   public bindGarment(garmentRoot: THREE.Object3D): void {
     this.meshBindings = [];
     this.garmentVertCount = 0;
+    this.overlayBindings = [];
+    this.overlayCandTris = new Int32Array(0);
+    this.overlayCandSigns = new Int8Array(0);
+    this.overlayVertexSet.clear();
 
     const spatialMap = new Map<string, number>();
     const tempCoords: number[] = [];
@@ -691,6 +710,7 @@ export class WeldedClothSolver {
     const tempCollar: number[] = [];
     const tempPocketVerts: number[] = [];
     const tempFrontTorsoVerts: number[] = [];
+    const frontTorsoTris: [number, number, number][] = [];
     const weldedTris: [number, number, number][] = [];
 
     const quantKey = (x: number, y: number, z: number) =>
@@ -842,7 +862,9 @@ export class WeldedClothSolver {
       if (geom.index) {
         const idx = geom.index.array;
         for (let f = 0; f < idx.length; f += 3) {
-          weldedTris.push([vToP[idx[f]], vToP[idx[f + 1]], vToP[idx[f + 2]]]);
+          const tri: [number, number, number] = [vToP[idx[f]], vToP[idx[f + 1]], vToP[idx[f + 2]]];
+          weldedTris.push(tri);
+          if (isFrontTorsoMesh) frontTorsoTris.push(tri);
         }
       }
 
@@ -1049,6 +1071,10 @@ export class WeldedClothSolver {
       }
     }
 
+    // Bind floating chest pocket layer to underlying front-torso triangles BEFORE pre-seating
+    // so authored normal separation (>= 3.0 mm) is preserved across chest collision and arm poses.
+    this.initOverlayBindings(tempPocketVerts, frontTorsoTris);
+
     // Seat garment cleanly outside avatar skin at P0 while keeping pattern conRestLen intact
     if (this.particleCount > 0) {
       const subDt = 1 / 240;
@@ -1061,8 +1087,10 @@ export class WeldedClothSolver {
         this.collider.resolveCollisions(this.pos, this.invMass, this.particleCount, 0.008, true, undefined, 0.96);
         this.conLambda.fill(0);
         this.solveConstraintsPass(preAlphaWarp, preAlphaWeft, preAlphaShear, preAlphaBend);
+        this.enforceOverlayClearance(1.0);
       }
       this.collider.resolveCollisions(this.pos, this.invMass, this.particleCount, 0.007, true, undefined, 0.98);
+      this.enforceOverlayClearance(1.0);
       // Update restPos reference frame only for initially-buried non-collar vertices that moved > 4 mm to escape skin
       // so torso guidance does not drag the shirt back inside larger bodies while conRestLen stays true to the pattern.
       for (let p = 0; p < this.particleCount; p++) {
@@ -1071,10 +1099,12 @@ export class WeldedClothSolver {
         const dx = this.pos[ix] - this.restPos[ix];
         const dy = this.pos[ix + 1] - this.restPos[ix + 1];
         const dz = this.pos[ix + 2] - this.restPos[ix + 2];
-        if (dx * dx + dy * dy + dz * dz > 0.004 * 0.004) {
-          this.restPos[ix] = this.pos[ix];
-          this.restPos[ix + 1] = this.pos[ix + 1];
-          this.restPos[ix + 2] = this.pos[ix + 2];
+        if (dx * dx + dy * dy + dz * dz > 0.004 * 0.004 || this.overlayBindings.length > 0) {
+          if (dx * dx + dy * dy + dz * dz > 0.004 * 0.004 || this.overlayVertexSet.has(p)) {
+            this.restPos[ix] = this.pos[ix];
+            this.restPos[ix + 1] = this.pos[ix + 1];
+            this.restPos[ix + 2] = this.pos[ix + 2];
+          }
         }
       }
       this.prevPos.set(this.pos);
@@ -1146,8 +1176,254 @@ export class WeldedClothSolver {
     this.lastTunneling = 0;
     this.lastPenReport = this.collider.measurePenetration(this.pos, this.particleCount);
     this.updateDeformationAndStabilityMetrics(1 / 60);
+    this.enforceOverlayClearance(1.0);
     this.syncMeshes();
     this.simState = 'STABLE';
+  }
+
+  private closestTriBary(
+    px: number, py: number, pz: number,
+    ax: number, ay: number, az: number,
+    bx: number, by: number, bz: number,
+    cx: number, cy: number, cz: number,
+    outBary: [number, number, number],
+    outPt: [number, number, number]
+  ): number {
+    const abx = bx - ax, aby = by - ay, abz = bz - az;
+    const acx = cx - ax, acy = cy - ay, acz = cz - az;
+    const apx = px - ax, apy = py - ay, apz = pz - az;
+    const d1 = abx * apx + aby * apy + abz * apz;
+    const d2 = acx * apx + acy * apy + acz * apz;
+    let wa = 1, wb = 0, wc = 0;
+    if (d1 <= 0 && d2 <= 0) {
+      wa = 1; wb = 0; wc = 0;
+    } else {
+      const bpx = px - bx, bpy = py - by, bpz = pz - bz;
+      const d3 = abx * bpx + aby * bpy + abz * bpz;
+      const d4 = acx * bpx + acy * bpy + acz * bpz;
+      if (d3 >= 0 && d4 <= d3) {
+        wa = 0; wb = 1; wc = 0;
+      } else {
+        const vc = d1 * d4 - d3 * d2;
+        if (vc <= 0 && d1 >= 0 && d3 <= 0) {
+          const v = d1 / (d1 - d3);
+          wa = 1 - v; wb = v; wc = 0;
+        } else {
+          const cpx = px - cx, cpy = py - cy, cpz = pz - cz;
+          const d5 = abx * cpx + aby * cpy + abz * cpz;
+          const d6 = acx * cpx + acy * cpy + acz * cpz;
+          if (d6 >= 0 && d5 <= d6) {
+            wa = 0; wb = 0; wc = 1;
+          } else {
+            const vb = d5 * d2 - d1 * d6;
+            if (vb <= 0 && d2 >= 0 && d6 <= 0) {
+              const w = d2 / (d2 - d6);
+              wa = 1 - w; wb = 0; wc = w;
+            } else {
+              const va = d3 * d6 - d5 * d4;
+              if (va <= 0 && d4 - d3 >= 0 && d5 - d6 >= 0) {
+                const w = (d4 - d3) / (d4 - d3 + (d5 - d6));
+                wa = 0; wb = 1 - w; wc = w;
+              } else {
+                const denom = 1 / (va + vb + vc);
+                wb = vb * denom;
+                wc = vc * denom;
+                wa = 1 - wb - wc;
+              }
+            }
+          }
+        }
+      }
+    }
+    const qx = ax * wa + bx * wb + cx * wc;
+    const qy = ay * wa + by * wb + cy * wc;
+    const qz = az * wa + bz * wb + cz * wc;
+    outBary[0] = wa; outBary[1] = wb; outBary[2] = wc;
+    outPt[0] = qx; outPt[1] = qy; outPt[2] = qz;
+    const dx = px - qx, dy = py - qy, dz = pz - qz;
+    return dx * dx + dy * dy + dz * dz;
+  }
+
+  private initOverlayBindings(pocketVerts: number[], frontTris: [number, number, number][]): void {
+    if (pocketVerts.length === 0 || frontTris.length === 0) return;
+    let pMinX = Infinity, pMaxX = -Infinity, pMinY = Infinity, pMaxY = -Infinity, pMinZ = Infinity, pMaxZ = -Infinity;
+    for (const p of pocketVerts) {
+      const ix = p * 3;
+      const x = this.restPos[ix], y = this.restPos[ix + 1], z = this.restPos[ix + 2];
+      if (x < pMinX) pMinX = x; if (x > pMaxX) pMaxX = x;
+      if (y < pMinY) pMinY = y; if (y > pMaxY) pMaxY = y;
+      if (z < pMinZ) pMinZ = z; if (z > pMaxZ) pMaxZ = z;
+    }
+    const pad = 0.08;
+    const cands: [number, number, number][] = [];
+    const candSigns: number[] = [];
+    for (const tri of frontTris) {
+      const ia = tri[0] * 3, ib = tri[1] * 3, ic = tri[2] * 3;
+      const cx = (this.restPos[ia] + this.restPos[ib] + this.restPos[ic]) / 3;
+      const cy = (this.restPos[ia + 1] + this.restPos[ib + 1] + this.restPos[ic + 1]) / 3;
+      const cz = (this.restPos[ia + 2] + this.restPos[ib + 2] + this.restPos[ic + 2]) / 3;
+      if (
+        cx >= pMinX - pad && cx <= pMaxX + pad &&
+        cy >= pMinY - pad && cy <= pMaxY + pad &&
+        cz >= pMinZ - pad && cz <= pMaxZ + pad
+      ) {
+        cands.push(tri);
+        const abx = this.restPos[ib] - this.restPos[ia], aby = this.restPos[ib + 1] - this.restPos[ia + 1], abz = this.restPos[ib + 2] - this.restPos[ia + 2];
+        const acx = this.restPos[ic] - this.restPos[ia], acy = this.restPos[ic + 1] - this.restPos[ia + 1], acz = this.restPos[ic + 2] - this.restPos[ia + 2];
+        const nz = abx * acy - aby * acx;
+        candSigns.push(nz >= 0 ? 1 : -1);
+      }
+    }
+    if (cands.length === 0) return;
+    this.overlayCandTris = new Int32Array(cands.length * 3);
+    this.overlayCandSigns = new Int8Array(cands.length);
+    for (let i = 0; i < cands.length; i++) {
+      this.overlayCandTris[i * 3] = cands[i][0];
+      this.overlayCandTris[i * 3 + 1] = cands[i][1];
+      this.overlayCandTris[i * 3 + 2] = cands[i][2];
+      this.overlayCandSigns[i] = candSigns[i];
+    }
+
+    const bary: [number, number, number] = [0, 0, 0];
+    const qPt: [number, number, number] = [0, 0, 0];
+    const bestBary: [number, number, number] = [0, 0, 0];
+    const bestPt: [number, number, number] = [0, 0, 0];
+
+    for (const pIdx of pocketVerts) {
+      const px = this.restPos[pIdx * 3], py = this.restPos[pIdx * 3 + 1], pz = this.restPos[pIdx * 3 + 2];
+      let bestD2 = Infinity;
+      let bestIdx = -1;
+      for (let ti = 0; ti < cands.length; ti++) {
+        const [ta, tb, tc] = cands[ti];
+        const ia = ta * 3, ib = tb * 3, ic = tc * 3;
+        const d2 = this.closestTriBary(
+          px, py, pz,
+          this.restPos[ia], this.restPos[ia + 1], this.restPos[ia + 2],
+          this.restPos[ib], this.restPos[ib + 1], this.restPos[ib + 2],
+          this.restPos[ic], this.restPos[ic + 1], this.restPos[ic + 2],
+          bary, qPt
+        );
+        if (d2 < bestD2) {
+          bestD2 = d2;
+          bestIdx = ti;
+          bestBary[0] = bary[0]; bestBary[1] = bary[1]; bestBary[2] = bary[2];
+          bestPt[0] = qPt[0]; bestPt[1] = qPt[1]; bestPt[2] = qPt[2];
+        }
+      }
+      if (bestIdx >= 0) {
+        const [ta, tb, tc] = cands[bestIdx];
+        const ia = ta * 3, ib = tb * 3, ic = tc * 3;
+        const abx = this.restPos[ib] - this.restPos[ia], aby = this.restPos[ib + 1] - this.restPos[ia + 1], abz = this.restPos[ib + 2] - this.restPos[ia + 2];
+        const acx = this.restPos[ic] - this.restPos[ia], acy = this.restPos[ic + 1] - this.restPos[ia + 1], acz = this.restPos[ic + 2] - this.restPos[ia + 2];
+        const sgn = candSigns[bestIdx];
+        let nx = sgn * (aby * acz - abz * acy);
+        let ny = sgn * (abz * acx - abx * acz);
+        let nz = sgn * (abx * acy - aby * acx);
+        const nl = Math.hypot(nx, ny, nz);
+        let restGap = 0.004;
+        if (nl > 1e-8) {
+          nx /= nl; ny /= nl; nz /= nl;
+          restGap = Math.max(0.0032, (px - bestPt[0]) * nx + (py - bestPt[1]) * ny + (pz - bestPt[2]) * nz);
+        }
+        this.overlayBindings.push({
+          pIdx, ta, tb, tc,
+          wa: bestBary[0], wb: bestBary[1], wc: bestBary[2],
+          minGap: Math.max(0.0032, restGap * 0.90),
+          restGap,
+          normalSign: sgn,
+        });
+        this.overlayVertexSet.add(pIdx);
+      }
+    }
+  }
+
+  /**
+   * Keeps floating overlay panels (such as PANEL-POCKET-CHEST) strictly outside
+   * the underlying front-torso triangles along their outward cloth normal so
+   * torso wrinkles or avatar collision pushouts never poke through or Z-fight.
+   */
+  private enforceOverlayClearance(stiffness: number): void {
+    if (this.overlayBindings.length === 0) return;
+    const bary: [number, number, number] = [0, 0, 0];
+    const qPt: [number, number, number] = [0, 0, 0];
+    const triCount = this.overlayCandTris.length / 3;
+
+    for (let bi = 0; bi < this.overlayBindings.length; bi++) {
+      const b = this.overlayBindings[bi];
+      const ip = b.pIdx * 3;
+      let px = this.pos[ip], py = this.pos[ip + 1], pz = this.pos[ip + 2];
+
+      // 1) Parent-patch tracking keeps pocket aligned above its authored torso patch
+      const ia = b.ta * 3, ib = b.tb * 3, ic = b.tc * 3;
+      const ax = this.pos[ia], ay = this.pos[ia + 1], az = this.pos[ia + 2];
+      const bx = this.pos[ib], by = this.pos[ib + 1], bz = this.pos[ib + 2];
+      const cx = this.pos[ic], cy = this.pos[ic + 1], cz = this.pos[ic + 2];
+      const qx = ax * b.wa + bx * b.wb + cx * b.wc;
+      const qy = ay * b.wa + by * b.wb + cy * b.wc;
+      const qz = az * b.wa + bz * b.wb + cz * b.wc;
+      const abx = bx - ax, aby = by - ay, abz = bz - az;
+      const acx = cx - ax, acy = cy - ay, acz = cz - az;
+      let nx = b.normalSign * (aby * acz - abz * acy);
+      let ny = b.normalSign * (abz * acx - abx * acz);
+      let nz = b.normalSign * (abx * acy - aby * acx);
+      const nl = Math.hypot(nx, ny, nz);
+      if (nl <= 1e-8) continue;
+      nx /= nl; ny /= nl; nz /= nl;
+
+      const sdParent = (px - qx) * nx + (py - qy) * ny + (pz - qz) * nz;
+      if (sdParent < b.minGap) {
+        const push = Math.min(0.015, b.minGap - sdParent) * stiffness;
+        px += nx * push; py += ny * push; pz += nz * push;
+      } else if (sdParent > b.restGap + 0.0025) {
+        const pull = Math.min(0.012, sdParent - (b.restGap + 0.0025)) * (stiffness * 0.45);
+        px -= nx * pull; py -= ny * pull; pz -= nz * pull;
+      }
+
+      // 2) Single-worst strict-interior guard against nearby forward-facing chest wrinkles
+      // Project strictly along smooth parent outward normal nx/ny/nz (never laterally) so XPBD edges never tear.
+      let worstDeficit = 0;
+      for (let ti = 0; ti < triCount; ti++) {
+        const ta = this.overlayCandTris[ti * 3] * 3;
+        const tb = this.overlayCandTris[ti * 3 + 1] * 3;
+        const tc = this.overlayCandTris[ti * 3 + 2] * 3;
+        const tAx = this.pos[ta], tAy = this.pos[ta + 1], tAz = this.pos[ta + 2];
+        const tBx = this.pos[tb], tBy = this.pos[tb + 1], tBz = this.pos[tb + 2];
+        const tCx = this.pos[tc], tCy = this.pos[tc + 1], tCz = this.pos[tc + 2];
+        const cenX = (tAx + tBx + tCx) / 3;
+        const cenY = (tAy + tBy + tCy) / 3;
+        const cenZ = (tAz + tBz + tCz) / 3;
+        if ((px - cenX) * (px - cenX) + (py - cenY) * (py - cenY) + (pz - cenZ) * (pz - cenZ) > 0.0012) continue;
+
+        const d2 = this.closestTriBary(px, py, pz, tAx, tAy, tAz, tBx, tBy, tBz, tCx, tCy, tCz, bary, qPt);
+        if (d2 > 0.0010) continue;
+        // Require orthogonal projection inside triangle interior so side edges never kick vertices laterally
+        if (bary[0] <= 0.01 || bary[1] <= 0.01 || bary[2] <= 0.01) continue;
+        const e1x = tBx - tAx, e1y = tBy - tAy, e1z = tBz - tAz;
+        const e2x = tCx - tAx, e2y = tCy - tAy, e2z = tCz - tAz;
+        const sgn = this.overlayCandSigns[ti];
+        let tnx = sgn * (e1y * e2z - e1z * e2y);
+        let tny = sgn * (e1z * e2x - e1x * e2z);
+        let tnz = sgn * (e1x * e2y - e1y * e2x);
+        const tnl = Math.hypot(tnx, tny, tnz);
+        if (tnl <= 1e-8) continue;
+        tnx /= tnl; tny /= tnl; tnz /= tnl;
+        // Skip extreme folded/inverted crease triangles (>75° away from the smooth torso outward normal)
+        if (tnx * nx + tny * ny + tnz * nz < 0.25) continue;
+        const sd = (px - qPt[0]) * tnx + (py - qPt[1]) * tny + (pz - qPt[2]) * tnz;
+        if (sd < b.minGap && sd > -0.025) {
+          const deficit = b.minGap - sd;
+          if (deficit > worstDeficit) worstDeficit = deficit;
+        }
+      }
+      if (worstDeficit > 0) {
+        const push = Math.min(0.016, worstDeficit) * stiffness;
+        px += nx * push; py += ny * push; pz += nz * push;
+      }
+
+      this.pos[ip] = px;
+      this.pos[ip + 1] = py;
+      this.pos[ip + 2] = pz;
+    }
   }
 
   /** Instantaneously snap skeleton to target pose (useful for deterministic headless regression) */
@@ -1474,6 +1750,7 @@ export class WeldedClothSolver {
 
       // 3. Solve XPBD constraints after collision push to prevent residual stripe-stretch artifacts
       this.solveConstraintsPass(alphaWarp, alphaWeft, alphaShear, alphaBend);
+      this.enforceOverlayClearance(0.85);
       this.solveConstraintsPass(alphaWarp, alphaWeft, alphaShear, alphaBend);
       if (s === substeps - 1) {
         // Final clean skin-surface projection after last constraint pass so deltoid/arms stay strictly covered
@@ -1486,6 +1763,7 @@ export class WeldedClothSolver {
           undefined,
           0.98
         );
+        this.enforceOverlayClearance(1.0);
       }
     }
 
