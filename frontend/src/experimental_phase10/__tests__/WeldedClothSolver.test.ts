@@ -309,15 +309,15 @@ describe('WeldedClothSolver (Phase 10.4-10.7)', () => {
     neck01.position.set(0, 0.28, 0.02); // Bone origin displaced ~0.85m behind body & +14cm high vs skin
     spine01.add(neck01);
     const upL = new THREE.Bone();
-    upL.name = 'upperarm01.L';
+    upL.name = 'upperarm01L'; // Matches Three.js GLTFLoader PropertyBinding dot-sanitized bone names
     upL.position.set(0.02, 0.04, 0.03);
     spine01.add(upL);
     const loL = new THREE.Bone();
-    loL.name = 'lowerarm01.L';
+    loL.name = 'lowerarm01L';
     loL.position.set(0.40, -0.50, 0.10);
     upL.add(loL);
     const upR = new THREE.Bone();
-    upR.name = 'upperarm01.R';
+    upR.name = 'upperarm01R';
     upR.position.set(-0.02, 0.04, 0.03);
     spine01.add(upR);
 
@@ -332,16 +332,24 @@ describe('WeldedClothSolver (Phase 10.4-10.7)', () => {
       const x = posAttr.getX(i);
       if (y > 1.32 && Math.abs(x) < 0.10) {
         skinIdx[i * 4] = 2; // neck01
+        skinWgt[i * 4] = 1.0;
       } else if (x > 0.14 && y < 1.20) {
-        skinIdx[i * 4] = 4; // lowerarm01.L
+        skinIdx[i * 4] = 4; // lowerarm01L <-> upperarm01L elbow seam
+        skinIdx[i * 4 + 1] = 3;
+        skinWgt[i * 4] = 0.6;
+        skinWgt[i * 4 + 1] = 0.4;
       } else if (x > 0.12) {
-        skinIdx[i * 4] = 3; // upperarm01.L
+        skinIdx[i * 4] = 3; // upperarm01L <-> spine01 glenoid seam
+        skinIdx[i * 4 + 1] = 1;
+        skinWgt[i * 4] = 0.6;
+        skinWgt[i * 4 + 1] = 0.4;
       } else if (x < -0.12) {
-        skinIdx[i * 4] = 5; // upperarm01.R
+        skinIdx[i * 4] = 5; // upperarm01R
+        skinWgt[i * 4] = 1.0;
       } else {
         skinIdx[i * 4] = 1; // spine01
+        skinWgt[i * 4] = 1.0;
       }
-      skinWgt[i * 4] = 1.0;
     }
     geom.setAttribute('skinIndex', new THREE.BufferAttribute(skinIdx, 4));
     geom.setAttribute('skinWeight', new THREE.BufferAttribute(skinWgt, 4));

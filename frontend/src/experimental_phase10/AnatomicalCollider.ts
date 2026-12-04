@@ -53,6 +53,10 @@ const JOINT_SEAM_SPEC: Record<string, string[]> = {
   'wrist.R': ['lowerarm02.R', 'lowerarm01.R'],
 };
 
+const JOINT_SEAM_SPEC_NORMALIZED = new Map<string, string[]>(
+  Object.entries(JOINT_SEAM_SPEC).map(([k, v]) => [k.replace(/\./g, ''), v])
+);
+
 /**
  * Computes skin-weighted anatomical joint seam centers (and local offsets in
  * each bone's frame) for any SkinnedMesh at bind pose. Used by both
@@ -79,13 +83,14 @@ export function computeSkinWeightedJointAnchors(skMesh: THREE.SkinnedMesh): Skin
   const boneIdxByName = new Map<string, number>();
   for (let bi = 0; bi < nBones; bi++) {
     boneIdxByName.set(bones[bi].name, bi);
+    boneIdxByName.set(bones[bi].name.replace(/\./g, ''), bi);
   }
 
   const seamSums = new Map<number, [number, number, number, number]>();
   const seamLookup = new Map<number, Set<number>>();
   for (let bi = 0; bi < nBones; bi++) {
     const bone = bones[bi];
-    const specNames = JOINT_SEAM_SPEC[bone.name];
+    const specNames = JOINT_SEAM_SPEC[bone.name] ?? JOINT_SEAM_SPEC_NORMALIZED.get(bone.name.replace(/\./g, ''));
     const pSet = new Set<number>();
     if (specNames) {
       for (const pn of specNames) {
