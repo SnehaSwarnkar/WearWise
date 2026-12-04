@@ -350,6 +350,8 @@ export class WeldedClothSolver {
   private pos!: Float32Array;
   private prevPos!: Float32Array;
   private restPos!: Float32Array;
+  private frameTargets!: Float32Array;
+  private prevFrameTargets!: Float32Array;
   private strain!: Float32Array;
   private strainSumTmp!: Float32Array;
   private strainCountTmp!: Uint16Array;
@@ -557,19 +559,22 @@ export class WeldedClothSolver {
     }
     const sleeveBlendWidth = Math.max(0.085, shoulderAnchorX * 0.58);
 
-    // Rest arm bone segment positions for geometry-aware sleeve detection on unified meshes
+    // Rest arm bone segment positions for geometry-aware sleeve & deltoid crown detection
     const armSegs: { L?: { a: THREE.Vector3; b: THREE.Vector3 }; R?: { a: THREE.Vector3; b: THREE.Vector3 } } = {};
     const bLoL = this.bones.get('lowerarm01.L');
     const bLoR = this.bones.get('lowerarm01.R');
+    let armCrownY = underarmY + (gMaxY - underarmY) * 0.48;
     if (bUpL && bLoL) {
       const a = new THREE.Vector3(), b = new THREE.Vector3();
       bUpL.getWorldPosition(a); bLoL.getWorldPosition(b);
       armSegs.L = { a, b };
+      armCrownY = a.y - 0.005;
     }
     if (bUpR && bLoR) {
       const a = new THREE.Vector3(), b = new THREE.Vector3();
       bUpR.getWorldPosition(a); bLoR.getWorldPosition(b);
       armSegs.R = { a, b };
+      if (!bUpL) armCrownY = a.y - 0.005;
     }
     const distToSeg = (px: number, py: number, pz: number, a: THREE.Vector3, b: THREE.Vector3): number => {
       const abx = b.x - a.x, aby = b.y - a.y, abz = b.z - a.z;
@@ -607,20 +612,22 @@ export class WeldedClothSolver {
         let side = 0;
         let blend = 0.0;
         let armRatio = 0.0;
+        const onUpperCrown = y >= armCrownY;
         if (isSleeveL) {
           side = 1;
-          blend = Math.min(0.96, Math.max(0.32, (relX - shoulderAnchorX * 0.85) / sleeveBlendWidth));
-          armRatio = Math.min(1.0, Math.max(0.12, (relX - shoulderAnchorX * 0.92) / sleeveBlendWidth));
+          blend = Math.min(0.96, Math.max(onUpperCrown ? 0.52 : 0.32, (relX - shoulderAnchorX * 0.85) / sleeveBlendWidth));
+          armRatio = Math.min(1.0, Math.max(onUpperCrown ? 0.32 : 0.12, (relX - shoulderAnchorX * 0.92) / sleeveBlendWidth));
         } else if (isSleeveR) {
           side = -1;
-          blend = Math.min(0.96, Math.max(0.32, (-relX - shoulderAnchorX * 0.85) / sleeveBlendWidth));
-          armRatio = Math.min(1.0, Math.max(0.12, (-relX - shoulderAnchorX * 0.92) / sleeveBlendWidth));
+          blend = Math.min(0.96, Math.max(onUpperCrown ? 0.52 : 0.32, (-relX - shoulderAnchorX * 0.85) / sleeveBlendWidth));
+          armRatio = Math.min(1.0, Math.max(onUpperCrown ? 0.32 : 0.12, (-relX - shoulderAnchorX * 0.92) / sleeveBlendWidth));
         } else if (!isExcludedTorsoPanel && y >= shoulderCapY) {
-          if (absRelX > shoulderAnchorX * 0.86) {
+          const crownStart = onUpperCrown ? shoulderAnchorX * 0.82 : shoulderAnchorX * 0.86;
+          if (absRelX > crownStart) {
             side = relX > 0 ? 1 : -1;
-            const capT = (absRelX - shoulderAnchorX * 0.86) / sleeveBlendWidth;
-            blend = Math.min(0.85, Math.max(0.0, capT * 1.12));
-            armRatio = Math.min(0.58, Math.max(0.0, capT * 0.72));
+            const capT = (absRelX - crownStart) / sleeveBlendWidth;
+            blend = Math.min(onUpperCrown ? 0.86 : 0.72, Math.max(0.0, capT * 1.12));
+            armRatio = Math.min(onUpperCrown ? 0.62 : 0.45, Math.max(0.0, capT * 0.75));
           }
         } else if (!isExcludedTorsoPanel && y >= underarmY - 0.03) {
           if (absRelX > shoulderAnchorX * 0.86) {
@@ -633,15 +640,15 @@ export class WeldedClothSolver {
         if (!isSleeveL && !isSleeveR && !isExcludedTorsoPanel && !mesh.name.includes('PANEL-') && y >= underarmY - 0.24) {
           // Single-mesh storefront GLBs (e.g. geometry_0): torso tapers narrower below underarm while A-pose sleeves flare outward
           const dropT = Math.max(0, Math.min(1, (underarmY - y) / 0.24));
-          const torsoBoundX = shoulderAnchorX * (0.92 - dropT * 0.14);
+          const torsoBoundX = shoulderAnchorX * (onUpperCrown ? 0.82 : 0.92 - dropT * 0.14);
           const candSide = relX > 0 ? 1 : -1;
           const seg = candSide > 0 ? armSegs.L : armSegs.R;
           const nearArm = seg ? distToSeg(x, y, z, seg.a, seg.b) < 0.115 : false;
-          if (absRelX > torsoBoundX && (absRelX > shoulderAnchorX * 0.98 || nearArm)) {
+          if (absRelX > torsoBoundX && (absRelX > shoulderAnchorX * (onUpperCrown ? 0.86 : 0.98) || nearArm)) {
             side = candSide;
             const span = (absRelX - torsoBoundX) / sleeveBlendWidth;
-            blend = Math.max(blend, Math.min(0.95, Math.max(0.25, span)));
-            armRatio = Math.max(armRatio, Math.min(1.0, Math.max(0.08, span)));
+            blend = Math.max(blend, Math.min(0.95, Math.max(onUpperCrown ? 0.36 : 0.25, span)));
+            armRatio = Math.max(armRatio, Math.min(1.0, Math.max(onUpperCrown ? 0.20 : 0.08, span)));
           }
         }
 
@@ -689,6 +696,8 @@ export class WeldedClothSolver {
     this.pos = new Float32Array(tempCoords);
     this.prevPos = new Float32Array(tempCoords);
     this.restPos = new Float32Array(tempCoords);
+    this.frameTargets = new Float32Array(tempCoords);
+    this.prevFrameTargets = new Float32Array(tempCoords);
     this.strain = new Float32Array(this.particleCount);
     this.strainSumTmp = new Float32Array(this.particleCount);
     this.strainCountTmp = new Uint16Array(this.particleCount);
@@ -912,6 +921,8 @@ export class WeldedClothSolver {
         }
       }
       this.prevPos.set(this.pos);
+      this.frameTargets.set(this.restPos);
+      this.prevFrameTargets.set(this.restPos);
       this.syncMeshes();
     }
 
@@ -963,6 +974,8 @@ export class WeldedClothSolver {
     this.resetEpoch++;
     this.pos.set(this.restPos);
     this.prevPos.set(this.restPos);
+    if (this.frameTargets) this.frameTargets.set(this.restPos);
+    if (this.prevFrameTargets) this.prevFrameTargets.set(this.restPos);
     if (this.strain) this.strain.fill(0);
     if (this.conLambda) this.conLambda.fill(0);
     this.targetPose = { ...NEUTRAL_POSE };
@@ -1139,6 +1152,84 @@ export class WeldedClothSolver {
     const dlE = this.deltaArmL.elements;
     const drE = this.deltaArmR.elements;
 
+    // Refresh pose-frame targets whenever skeleton moves; apply incremental bone transport
+    // before collision resolution so rising arms never sweep upward past sleeve cloth tops.
+    if (moved || this.stepCount === 1) {
+      for (let i = 0; i < this.particleCount; i++) {
+        const ix = i * 3;
+        const rx = this.restPos[ix];
+        const ry = this.restPos[ix + 1];
+        const rz = this.restPos[ix + 2];
+
+        const hBlend = Math.min(1.0, Math.max(0.0, (ry - this.restMinY) / this.restSpanY));
+        const txLo = dloE[0] * rx + dloE[4] * ry + dloE[8] * rz + dloE[12];
+        const tyLo = dloE[1] * rx + dloE[5] * ry + dloE[9] * rz + dloE[13];
+        const tzLo = dloE[2] * rx + dloE[6] * ry + dloE[10] * rz + dloE[14];
+        const txHi = duE[0] * rx + duE[4] * ry + duE[8] * rz + duE[12];
+        const tyHi = duE[1] * rx + duE[5] * ry + duE[9] * rz + duE[13];
+        const tzHi = duE[2] * rx + duE[6] * ry + duE[10] * rz + duE[14];
+
+        let targetX = txLo + (txHi - txLo) * hBlend;
+        let targetY = tyLo + (tyHi - tyLo) * hBlend;
+        let targetZ = tzLo + (tzHi - tzLo) * hBlend;
+
+        const side = this.sleeveSide[i];
+        const blend = this.sleeveBlend[i];
+        const armRatio = this.sleeveArmRatio ? this.sleeveArmRatio[i] : 1.0;
+
+        if (side !== 0 && blend > 0.05) {
+          const dsE = side > 0 ? dslE : dsrE;
+          const daE = side > 0 ? dlE : drE;
+          const txS = dsE[0] * rx + dsE[4] * ry + dsE[8] * rz + dsE[12];
+          const tyS = dsE[1] * rx + dsE[5] * ry + dsE[9] * rz + dsE[13];
+          const tzS = dsE[2] * rx + dsE[6] * ry + dsE[10] * rz + dsE[14];
+
+          const txA = daE[0] * rx + daE[4] * ry + daE[8] * rz + daE[12];
+          const tyA = daE[1] * rx + daE[5] * ry + daE[9] * rz + daE[13];
+          const tzA = daE[2] * rx + daE[6] * ry + daE[10] * rz + daE[14];
+
+          const txG = txS + (txA - txS) * armRatio;
+          const tyG = tyS + (tyA - tyS) * armRatio;
+          const tzG = tzS + (tzA - tzS) * armRatio;
+
+          targetX += (txG - targetX) * blend;
+          targetY += (tyG - targetY) * blend;
+          targetZ += (tzG - targetZ) * blend;
+        } else if (this.isCollar[i]) {
+          targetX = txHi;
+          targetY = tyHi;
+          targetZ = tzHi;
+        }
+
+        if (moved && this.invMass[i] > 0) {
+          const dtx = targetX - this.prevFrameTargets[ix];
+          const dty = targetY - this.prevFrameTargets[ix + 1];
+          const dtz = targetZ - this.prevFrameTargets[ix + 2];
+          if (side !== 0 && blend > 0.05 && !this.isCollar[i]) {
+            const carry = Math.min(0.92, blend * 0.92);
+            this.pos[ix] += dtx * carry;
+            this.pos[ix + 1] += dty * carry;
+            this.pos[ix + 2] += dtz * carry;
+            this.prevPos[ix] += dtx * carry * 0.92;
+            this.prevPos[ix + 1] += dty * carry * 0.92;
+            this.prevPos[ix + 2] += dtz * carry * 0.92;
+          } else if (this.isCollar[i]) {
+            this.pos[ix] += dtx * 0.5;
+            this.pos[ix + 1] += dty * 0.5;
+            this.pos[ix + 2] += dtz * 0.5;
+            this.prevPos[ix] += dtx * 0.45;
+            this.prevPos[ix + 1] += dty * 0.45;
+            this.prevPos[ix + 2] += dtz * 0.45;
+          }
+        }
+
+        this.frameTargets[ix] = targetX;
+        this.frameTargets[ix + 1] = targetY;
+        this.frameTargets[ix + 2] = targetZ;
+      }
+      this.prevFrameTargets.set(this.frameTargets);
+    }
+
     let stepColMs = 0;
     let stepCapCorr = 0;
     let stepMeshCorr = 0;
@@ -1164,46 +1255,15 @@ export class WeldedClothSolver {
         let ny = this.pos[ix + 1] + vy + gravY;
         let nz = this.pos[ix + 2] + vz;
 
-        const rx = this.restPos[ix];
-        const ry = this.restPos[ix + 1];
-        const rz = this.restPos[ix + 2];
-
-        // Height-blended torso target between spine03 (waist/hem) and spine01 (chest/collar)
-        const hBlend = Math.min(1.0, Math.max(0.0, (ry - this.restMinY) / this.restSpanY));
-        const txLo = dloE[0] * rx + dloE[4] * ry + dloE[8] * rz + dloE[12];
-        const tyLo = dloE[1] * rx + dloE[5] * ry + dloE[9] * rz + dloE[13];
-        const tzLo = dloE[2] * rx + dloE[6] * ry + dloE[10] * rz + dloE[14];
-        const txHi = duE[0] * rx + duE[4] * ry + duE[8] * rz + duE[12];
-        const tyHi = duE[1] * rx + duE[5] * ry + duE[9] * rz + duE[13];
-        const tzHi = duE[2] * rx + duE[6] * ry + duE[10] * rz + duE[14];
-
-        const txT = txLo + (txHi - txLo) * hBlend;
-        const tyT = tyLo + (tyHi - tyLo) * hBlend;
-        const tzT = tzLo + (tzHi - tzLo) * hBlend;
+        const targetX = this.frameTargets[ix];
+        const targetY = this.frameTargets[ix + 1];
+        const targetZ = this.frameTargets[ix + 2];
 
         const side = this.sleeveSide[i];
         const blend = this.sleeveBlend[i];
         const armRatio = this.sleeveArmRatio ? this.sleeveArmRatio[i] : 1.0;
 
         if (side !== 0 && blend > 0.05) {
-          const dsE = side > 0 ? dslE : dsrE;
-          const daE = side > 0 ? dlE : drE;
-          const txS = dsE[0] * rx + dsE[4] * ry + dsE[8] * rz + dsE[12];
-          const tyS = dsE[1] * rx + dsE[5] * ry + dsE[9] * rz + dsE[13];
-          const tzS = dsE[2] * rx + dsE[6] * ry + dsE[10] * rz + dsE[14];
-
-          const txA = daE[0] * rx + daE[4] * ry + daE[8] * rz + daE[12];
-          const tyA = daE[1] * rx + daE[5] * ry + daE[9] * rz + daE[13];
-          const tzA = daE[2] * rx + daE[6] * ry + daE[10] * rz + daE[14];
-
-          const txG = txS + (txA - txS) * armRatio;
-          const tyG = tyS + (tyA - tyS) * armRatio;
-          const tzG = tzS + (tzA - tzS) * armRatio;
-
-          const targetX = txT + (txG - txT) * blend;
-          const targetY = tyT + (tyG - tyT) * blend;
-          const targetZ = tzT + (tzG - tzT) * blend;
-
           // Gentle elastic arm guidance so XPBD constraints preserve sleeve shape and prevent shoulder horns;
           // yield distal sleeve cuffs smoothly when the elbow flexes forward into the cuff.
           const elbowFlex = side > 0 ? this.currentPose.elbowFlexL : this.currentPose.elbowFlexR;
@@ -1211,21 +1271,21 @@ export class WeldedClothSolver {
             elbowFlex > 5 && armRatio > 0.6
               ? Math.max(0.28, 1.0 - (elbowFlex / 90) * 0.72 * ((armRatio - 0.6) / 0.4))
               : 1.0;
-          const pull = (0.025 + this.fabric.recoveryStiffness * 0.065) * blend * cuffYield;
+          const pull = (0.032 + this.fabric.recoveryStiffness * 0.070) * blend * cuffYield;
           nx += (targetX - nx) * pull;
           ny += (targetY - ny) * pull;
           nz += (targetZ - nz) * pull;
         } else if (this.isCollar[i]) {
           // Soft elastic neckline anchor: moves with spine01 without rigid clamping
-          nx += (txHi - nx) * 0.14;
-          ny += (tyHi - ny) * 0.14;
-          nz += (tzHi - nz) * 0.14;
+          nx += (targetX - nx) * 0.14;
+          ny += (targetY - ny) * 0.14;
+          nz += (targetZ - nz) * 0.14;
         } else {
           // Light torso pose-frame stabilization so cloth drapes freely under XPBD/collision without fighting skin
           const rec = this.fabric.recoveryStiffness * 0.018;
-          nx += (txT - nx) * rec;
-          ny += (tyT - ny) * (rec * 0.25);
-          nz += (tzT - nz) * rec;
+          nx += (targetX - nx) * rec;
+          ny += (targetY - ny) * (rec * 0.25);
+          nz += (targetZ - nz) * rec;
         }
 
         this.pos[ix] = nx;

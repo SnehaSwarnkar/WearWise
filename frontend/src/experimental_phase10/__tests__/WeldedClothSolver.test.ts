@@ -273,9 +273,26 @@ describe('WeldedClothSolver (Phase 10.4-10.7)', () => {
 
     const p3 = ARTICULATED_POSES.find((p) => p.id === 'P3')!;
     solver.setTargetPose(p3.state);
-    for (let i = 0; i < 45; i++) solver.step(1 / 60);
+    for (let i = 0; i < 60; i++) solver.step(1 / 60);
     const m3 = solver.getMetrics();
     expect(m3.maxDisplacementCm).toBeGreaterThan(2.0);
     expect(m3.maxPenetrationMm).toBeLessThan(2.0);
+
+    // Top-of-cuff vertex (index 5 in geometry_0) stays above upper-arm axis at 90deg instead of slipping below the arm
+    const p3TopCuffY = (mesh.geometry.attributes.position as THREE.BufferAttribute).getY(5);
+    const upBone = (solver as any).bones.get('upperarm01.L') as THREE.Bone;
+    const loBone = (solver as any).bones.get('lowerarm01.L') as THREE.Bone;
+    const pUp = new THREE.Vector3();
+    const pLo = new THREE.Vector3();
+    upBone.getWorldPosition(pUp);
+    loBone.getWorldPosition(pLo);
+    const armMidY = 0.5 * (pUp.y + pLo.y);
+    expect(p3TopCuffY).toBeGreaterThan(armMidY);
+
+    // Returning from 90deg back to P6 brings the sleeve down cleanly without stiff wings
+    solver.setTargetPose(p6.state);
+    for (let i = 0; i < 90; i++) solver.step(1 / 60);
+    const p6TopCuffY = (mesh.geometry.attributes.position as THREE.BufferAttribute).getY(5);
+    expect(p6TopCuffY).toBeLessThan(p3TopCuffY - 0.10);
   });
 });
