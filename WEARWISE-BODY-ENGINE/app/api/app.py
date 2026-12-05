@@ -9,7 +9,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.exceptions import RequestValidationError
 from fastapi.openapi.utils import get_openapi
 
-from app.config import CORS_ALLOWED_ORIGINS, DATA_DIR, DATABASE_URL, IS_PRODUCTION
+from app.config import CORS_ALLOWED_ORIGINS, DATABASE_URL, IS_PRODUCTION
 from app.api.v1 import v1_router
 from app.services.errors import ServiceError
 from app.domain.exceptions.base import DomainError
@@ -90,19 +90,19 @@ def create_app() -> FastAPI:
     def health_check():
         mongo_status = mongo.ping()
         is_healthy = mongo_status.get("ok", False) or not mongo.MONGODB_URI
-        db_diag = (
-            {"engine": "sqlite", "path": DATABASE_URL.replace("sqlite:///", "", 1)}
-            if DATABASE_URL.startswith("sqlite:///")
-            else {"engine": DATABASE_URL.split(":", 1)[0] or "unknown", "path": "<redacted>"}
-        )
+        db_engine = "sqlite" if DATABASE_URL.startswith("sqlite") else (DATABASE_URL.split(":", 1)[0] or "unknown")
+        safe_mongo = {
+            "ok": bool(mongo_status.get("ok", False)),
+            "engine": str(mongo_status.get("engine") or "mongodb_atlas"),
+            "status": str(mongo_status.get("status") or "unknown"),
+        }
         return {
             "status": "healthy" if is_healthy else "degraded",
             "phase": "6A",
             "service": "WearWise Backend API",
             "storage_mode": "content_addressable_local",
-            "data_dir": str(DATA_DIR),
-            "database": db_diag,
-            "mongodb": mongo_status,
+            "database": {"engine": db_engine},
+            "mongodb": safe_mongo,
         }
 
     # 5. Include Versioned v1 Router
