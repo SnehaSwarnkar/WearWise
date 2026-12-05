@@ -12,14 +12,14 @@ from sqlalchemy import create_engine, event
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import sessionmaker, Session
 
+from app.config import (
+    DATA_DIR as DEFAULT_DB_DIR,
+    DEFAULT_DB_PATH,
+    DATABASE_URL as DEFAULT_DATABASE_URL,
+)
 from app.db.base import Base
 # Import all models so Base.metadata knows about them
 import app.db.models  # noqa: F401
-
-
-DEFAULT_DB_DIR = Path(__file__).resolve().parent.parent.parent / "data"
-DEFAULT_DB_PATH = DEFAULT_DB_DIR / "wearwise.db"
-DEFAULT_DATABASE_URL = os.getenv("DATABASE_URL", f"sqlite:///{DEFAULT_DB_PATH}")
 
 
 @event.listens_for(Engine, "connect")

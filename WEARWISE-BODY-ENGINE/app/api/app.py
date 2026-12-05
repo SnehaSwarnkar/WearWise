@@ -9,7 +9,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.exceptions import RequestValidationError
 from fastapi.openapi.utils import get_openapi
 
-from app.config import CORS_ALLOWED_ORIGINS, IS_PRODUCTION
+from app.config import CORS_ALLOWED_ORIGINS, DATA_DIR, DATABASE_URL, IS_PRODUCTION
 from app.api.v1 import v1_router
 from app.services.errors import ServiceError
 from app.domain.exceptions.base import DomainError
@@ -90,11 +90,18 @@ def create_app() -> FastAPI:
     def health_check():
         mongo_status = mongo.ping()
         is_healthy = mongo_status.get("ok", False) or not mongo.MONGODB_URI
+        db_diag = (
+            {"engine": "sqlite", "path": DATABASE_URL.replace("sqlite:///", "", 1)}
+            if DATABASE_URL.startswith("sqlite:///")
+            else {"engine": DATABASE_URL.split(":", 1)[0] or "unknown", "path": "<redacted>"}
+        )
         return {
             "status": "healthy" if is_healthy else "degraded",
             "phase": "6A",
             "service": "WearWise Backend API",
             "storage_mode": "content_addressable_local",
+            "data_dir": str(DATA_DIR),
+            "database": db_diag,
             "mongodb": mongo_status,
         }
 

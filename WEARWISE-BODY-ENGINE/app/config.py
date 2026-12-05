@@ -11,14 +11,16 @@ from dotenv import load_dotenv
 # Base directories
 REPO_ROOT = Path(__file__).resolve().parent.parent
 MONOREPO_ROOT = REPO_ROOT.parent
-DATA_DIR = REPO_ROOT / "data"
-DATA_DIR.mkdir(parents=True, exist_ok=True)
 
 # Load root .env or local .env
 for candidate in [MONOREPO_ROOT / ".env", REPO_ROOT / ".env", Path(".env")]:
     if candidate.is_file():
         load_dotenv(candidate, override=False)
         break
+
+_custom_data_dir = os.getenv("WEARWISE_BODY_ENGINE_DATA_DIR", "").strip()
+DATA_DIR = Path(_custom_data_dir) if _custom_data_dir else (REPO_ROOT / "data")
+DATA_DIR.mkdir(parents=True, exist_ok=True)
 
 # MongoDB Configuration
 MONGODB_URI = os.getenv("MONGODB_URI", "")

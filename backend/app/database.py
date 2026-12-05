@@ -8,6 +8,7 @@ for environments where MongoDB is unreachable or unconfigured.
 
 import json
 import logging
+import os
 from pathlib import Path
 from typing import Any, Optional
 import pymongo
@@ -23,8 +24,9 @@ from app.config import (
 
 logger = logging.getLogger("wearwise.commerce.db")
 
-DATA_DIR = Path(__file__).parent.parent / "data"
-DATA_DIR.mkdir(exist_ok=True)
+_custom_data_dir = os.getenv("WEARWISE_COMMERCE_DATA_DIR", "").strip()
+DATA_DIR = Path(_custom_data_dir) if _custom_data_dir else (Path(__file__).parent.parent / "data")
+DATA_DIR.mkdir(parents=True, exist_ok=True)
 
 _mongo_client: Optional[MongoClient] = None
 _mongo_db = None
